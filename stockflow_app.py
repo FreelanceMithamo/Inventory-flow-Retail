@@ -1066,28 +1066,33 @@ def data_analysis():
     total_branches_all = df["Branch"].nunique()
 
     (
-        tab_overview,
-        tab_bestsellers,
-        tab_dead,
-        tab_branch,
-        tab_aging,
-        tab_status_gaps,
-        tab_replenish,
-        tab_coverage,
-        tab_quality,
-        tab_plan,
-    ) = st.tabs(
-        [
-            "📦 Stock Health Overview",
-            "⭐ Best Sellers & Stockout Risk",
-            "⚫ Dead & Slow Stock",
-            "🏬 Branch Performance",
-            "⏳ Stock Aging",
-            "🏷️ Availability Gaps",
-            "🔁 Replenishment Monitor",
-            "📶 Branch Coverage",
-            "🧪 Demand Quality",
-            "🛒 Order & Replenish",
+       (
+    tab_overview,
+    tab_bestsellers,
+    tab_dead,
+    tab_branch,
+    tab_aging,
+    tab_status_gaps,
+    tab_replenish,
+    tab_coverage,
+    tab_quality,
+    tab_plan,
+    tab_brand_analysis,          # ← new tab variable
+) = st.tabs(
+    [
+        "📦 Stock Health Overview",
+        "⭐ Best Sellers & Stockout Risk",
+        "⚫ Dead & Slow Stock",
+        "🏬 Branch Performance",
+        "⏳ Stock Aging",
+        "🏷️ Availability Gaps",
+        "🔁 Replenishment Monitor",
+        "📶 Branch Coverage",
+        "🧪 Demand Quality",
+        "🛒 Order & Replenish",
+        "🏷️ Brand Stock vs Sales",   # ← new tab label (must match position)
+    ]
+)
         ]
     )
 
