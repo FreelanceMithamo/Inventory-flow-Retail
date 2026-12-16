@@ -959,14 +959,13 @@ def smart_lpo():
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True
     )
-# ============================================================
-# Brand Stock vs Sales helpers (place near top of file / module)
-# ============================================================
-import numpy as np
-from datetime import datetime
 
-def _is_lda_category(item_group: str) -> str | None:
-    """Map ItemGroup1 to standardised LDA category."""
+
+# ============================================================
+# Brand Stock vs Sales helpers
+# ============================================================
+def _is_lda_category(item_group):
+    """Map ItemGroup1 to standardised LDA category (TV / FRIDGE / WASHING MACHINE)."""
     if not isinstance(item_group, str):
         return None
     g = item_group.upper().strip()
@@ -979,7 +978,7 @@ def _is_lda_category(item_group: str) -> str | None:
     return None
 
 
-def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
+def build_brand_stock_vs_sales_report(df):
     """Brand analysis focused on TVs, Fridges and Washing Machines."""
     work = df.copy()
     work["LDA_Category"] = work["ItemGroup1"].apply(_is_lda_category)
@@ -1159,87 +1158,6 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
         "5_All_LDA_Detail": work,
     }
 
-
-# ============================================================
-# UI – paste this AFTER the st.tabs(...) line
-# ============================================================
-with tab_brand_analysis:
-    st.subheader("Brand Stock vs Sales Analysis – TVs / Fridges / Washing Machines")
-    st.caption(
-        "Compares stock share vs sales share by Branch × Category × Brand. "
-        "Flags brands that are over-stocked relative to actual sell-out and "
-        "recommends higher-velocity brands / models to prioritise."
-    )
-
-    brand_report = build_brand_stock_vs_sales_report(df)
-
-    if "Message" in brand_report:
-        st.warning(brand_report["Message"].iloc[0, 0])
-    else:
-        summary_df = brand_report["1_Summary_Branch_Category"]
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Branches analysed", summary_df["Branch"].nunique())
-        c2.metric("Overstock flags", int(summary_df["Overstock_Flags"].sum()))
-        c3.metric("Opportunity flags", int(summary_df["Opportunity_Flags"].sum()))
-        c4.metric("Dead / very slow flags", int(summary_df["Dead_Flags"].sum()))
-
-        st.markdown("#### Branch × Category Summary")
-        st.dataframe(summary_df, use_container_width=True, height=280)
-
-        st.markdown("#### Brand Performance (Stock Share vs Sales Share)")
-        st.dataframe(
-            brand_report["2_Brand_Performance"][
-                [
-                    "Branch", "LDA_Category", "Brand",
-                    "Total_Stock", "Total_Sold", "Clean_Monthly_Avg",
-                    "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
-                    "Sell_Through_%", "Flag", "Rank_by_Velocity",
-                ]
-            ],
-            use_container_width=True,
-            height=380,
-        )
-
-        st.markdown("#### Over-stocked / Slow Brands (Action needed)")
-        if len(brand_report["3_Overstock_Flags"]) == 0:
-            st.success("No major overstock flags detected for LDA categories.")
-        else:
-            st.dataframe(
-                brand_report["3_Overstock_Flags"][
-                    [
-                        "Branch", "LDA_Category", "Brand",
-                        "Total_Stock", "Clean_Monthly_Avg",
-                        "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
-                        "Flag",
-                    ]
-                ],
-                use_container_width=True,
-                height=300,
-            )
-
-        st.markdown("#### Recommendations – What to Stock More")
-        st.dataframe(
-            brand_report["4_Recommendations_What_to_Stock"][
-                [
-                    "Branch", "LDA_Category", "Brand", "Model No",
-                    "Current_Stock", "Monthly_Avg", "Status",
-                    "Rank_by_Velocity", "Action",
-                ]
-            ],
-            use_container_width=True,
-            height=350,
-        )
-
-        # Download
-        excel_bytes = to_excel_bytes(brand_report)
-        st.download_button(
-            label="⬇️ Download Brand Stock vs Sales Analysis (Excel)",
-            data=excel_bytes,
-            file_name=f"Brand_Stock_vs_Sales_LDA_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="download_brand_analysis",
-        )
-
 # -------------------------------------------------
 # MODULE 4: Data Analysis & Insights  (uses demand_engine.py)
 # -------------------------------------------------
@@ -1345,33 +1263,30 @@ def data_analysis():
     total_branches_all = df["Branch"].nunique()
 
     (
-       (
-    tab_overview,
-    tab_bestsellers,
-    tab_dead,
-    tab_branch,
-    tab_aging,
-    tab_status_gaps,
-    tab_replenish,
-    tab_coverage,
-    tab_quality,
-    tab_plan,
-    tab_brand_analysis,          # ← new tab variable
-) = st.tabs(
-    [
-        "📦 Stock Health Overview",
-        "⭐ Best Sellers & Stockout Risk",
-        "⚫ Dead & Slow Stock",
-        "🏬 Branch Performance",
-        "⏳ Stock Aging",
-        "🏷️ Availability Gaps",
-        "🔁 Replenishment Monitor",
-        "📶 Branch Coverage",
-        "🧪 Demand Quality",
-        "🛒 Order & Replenish",
-        "🏷️ Brand Stock vs Sales",   # ← new tab label (must match position)
-    ]
-)
+        tab_overview,
+        tab_bestsellers,
+        tab_dead,
+        tab_branch,
+        tab_aging,
+        tab_status_gaps,
+        tab_replenish,
+        tab_coverage,
+        tab_quality,
+        tab_plan,
+        tab_brand_analysis,
+    ) = st.tabs(
+        [
+            "📦 Stock Health Overview",
+            "⭐ Best Sellers & Stockout Risk",
+            "⚫ Dead & Slow Stock",
+            "🏬 Branch Performance",
+            "⏳ Stock Aging",
+            "🏷️ Availability Gaps",
+            "🔁 Replenishment Monitor",
+            "📶 Branch Coverage",
+            "🧪 Demand Quality",
+            "🛒 Order & Replenish",
+            "🏷️ Brand Stock vs Sales",
         ]
     )
 
@@ -2016,6 +1931,81 @@ def data_analysis():
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
+    # ---- Brand Stock vs Sales ----
+    with tab_brand_analysis:
+        st.subheader("Brand Stock vs Sales Analysis – TVs / Fridges / Washing Machines")
+        st.caption(
+            "Compares stock share vs sales share by Branch × Category × Brand. "
+            "Flags brands that are over-stocked relative to actual sell-out and "
+            "recommends higher-velocity brands / models to prioritise."
+        )
+
+        brand_report = build_brand_stock_vs_sales_report(df)
+
+        if "Message" in brand_report:
+            st.warning(brand_report["Message"].iloc[0, 0])
+        else:
+            summary_df = brand_report["1_Summary_Branch_Category"]
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Branches analysed", summary_df["Branch"].nunique())
+            b2.metric("Overstock flags", int(summary_df["Overstock_Flags"].sum()))
+            b3.metric("Opportunity flags", int(summary_df["Opportunity_Flags"].sum()))
+            b4.metric("Dead / very slow flags", int(summary_df["Dead_Flags"].sum()))
+
+            st.markdown("#### Branch × Category Summary")
+            st.dataframe(summary_df, use_container_width=True, height=280)
+
+            st.markdown("#### Brand Performance (Stock Share vs Sales Share)")
+            st.dataframe(
+                brand_report["2_Brand_Performance"][
+                    [
+                        "Branch", "LDA_Category", "Brand",
+                        "Total_Stock", "Total_Sold", "Clean_Monthly_Avg",
+                        "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
+                        "Sell_Through_%", "Flag", "Rank_by_Velocity",
+                    ]
+                ],
+                use_container_width=True,
+                height=380,
+            )
+
+            st.markdown("#### Over-stocked / Slow Brands (Action needed)")
+            if len(brand_report["3_Overstock_Flags"]) == 0:
+                st.success("No major overstock flags detected for LDA categories.")
+            else:
+                st.dataframe(
+                    brand_report["3_Overstock_Flags"][
+                        [
+                            "Branch", "LDA_Category", "Brand",
+                            "Total_Stock", "Clean_Monthly_Avg",
+                            "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
+                            "Flag",
+                        ]
+                    ],
+                    use_container_width=True,
+                    height=300,
+                )
+
+            st.markdown("#### Recommendations – What to Stock More")
+            st.dataframe(
+                brand_report["4_Recommendations_What_to_Stock"][
+                    [
+                        "Branch", "LDA_Category", "Brand", "Model No",
+                        "Current_Stock", "Monthly_Avg", "Status",
+                        "Rank_by_Velocity", "Action",
+                    ]
+                ],
+                use_container_width=True,
+                height=350,
+            )
+
+            st.download_button(
+                label="⬇️ Download Brand Stock vs Sales Analysis (Excel)",
+                data=to_excel_bytes(brand_report),
+                file_name=f"Brand_Stock_vs_Sales_LDA_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download_brand_analysis",
+            )
 
 # -------------------------------------------------
 # MODULE 5: Aged Stock Transfer
@@ -2169,6 +2159,8 @@ def aged_stock_transfer():
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
+
+
 # -------------------------------------------------
 # MODULE 6: Per Branch Transfer
 # -------------------------------------------------
@@ -2484,9 +2476,9 @@ def per_branch_transfer():
             use_container_width=True
         )
 
-
     except Exception as exc:
         st.error(f"Could not process the workbook: {exc}")
+
 
 # -------------------------------------------------
 # Router
