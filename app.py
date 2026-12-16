@@ -961,14 +961,11 @@ def smart_lpo():
     )
 
 
-# -------------------------------------------------
-# # ============================================================
-# NEW TAB / SECTION: Brand Stock vs Sales Analysis (LDA focus)
-# Add this inside data_analysis() after the existing tabs are defined
 # ============================================================
-
-def _is_lda_category(item_group: str) -> str | None:
-    """Map ItemGroup1 (or similar) to standardised LDA category."""
+# Brand Stock vs Sales helpers
+# ============================================================
+def _is_lda_category(item_group):
+    """Map ItemGroup1 to standardised LDA category (TV / FRIDGE / WASHING MACHINE)."""
     if not isinstance(item_group, str):
         return None
     g = item_group.upper().strip()
@@ -981,27 +978,20 @@ def _is_lda_category(item_group: str) -> str | None:
     return None
 
 
-def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
-    """
-    Core brand analysis engine.
-    Returns a dict of DataFrames ready for Excel export.
-    Focus: TVs, Fridges, Washing Machines only.
-    """
+def build_brand_stock_vs_sales_report(df):
+    """Brand analysis focused on TVs, Fridges and Washing Machines."""
     work = df.copy()
-
-    # Standardise category
     work["LDA_Category"] = work["ItemGroup1"].apply(_is_lda_category)
     work = work[work["LDA_Category"].notna()].copy()
 
     if work.empty:
         return {
-            "Message": pd.DataFrame(
-                {"Note": ["No TVs / Fridges / Washing Machines found in ItemGroup1. "
-                          "Check column mapping or force category columns."]}
-            )
+            "Message": pd.DataFrame({
+                "Note": ["No TVs / Fridges / Washing Machines found in ItemGroup1."]
+            })
         }
 
-    # --- 1. Branch × Category × Brand aggregates ---
+    # Branch × Category × Brand aggregates
     brand_agg = (
         work.groupby(["Branch", "LDA_Category", "Brand"], as_index=False)
         .agg(
@@ -1017,7 +1007,7 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
     brand_agg["Clean_Monthly_Avg"] = brand_agg["Clean_Monthly_Avg"].round(1)
     brand_agg["Avg_Months_Cover"] = brand_agg["Avg_Months_Cover"].round(1)
 
-    # Calculate shares within Branch + Category
+    # Shares within Branch + Category
     totals = (
         brand_agg.groupby(["Branch", "LDA_Category"])
         .agg(
@@ -1031,36 +1021,25 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
 
     brand_agg["Stock_Share_%"] = (
         (brand_agg["Total_Stock"] / brand_agg["Cat_Stock"].replace(0, np.nan) * 100)
-        .fillna(0)
-        .round(1)
+        .fillna(0).round(1)
     )
     brand_agg["Sales_Share_%"] = (
         (brand_agg["Total_Sold"] / brand_agg["Cat_Sold"].replace(0, np.nan) * 100)
-        .fillna(0)
-        .round(1)
+        .fillna(0).round(1)
     )
     brand_agg["Monthly_Share_%"] = (
         (brand_agg["Clean_Monthly_Avg"] / brand_agg["Cat_Monthly"].replace(0, np.nan) * 100)
-        .fillna(0)
-        .round(1)
+        .fillna(0).round(1)
     )
-
-    # Key metric: Stock Share minus Sales Share (positive = overstocked relative to demand)
     brand_agg["Stock_vs_Sales_Gap"] = (
         brand_agg["Stock_Share_%"] - brand_agg["Sales_Share_%"]
     ).round(1)
-
-    # Sell-through rate (units sold / (sold + current stock)) – simple proxy
     brand_agg["Sell_Through_%"] = (
         (brand_agg["Total_Sold"] / (brand_agg["Total_Sold"] + brand_agg["Total_Stock"]).replace(0, np.nan) * 100)
-        .fillna(0)
-        .round(1)
+        .fillna(0).round(1)
     )
 
-    # --- 2. Flag over-stocked / under-performing brands ---
-    # Rules of thumb (tunable):
-    # - Stock share significantly higher than sales share AND decent stock volume
-    # - Low sell-through
+    # Flags
     brand_agg["Flag"] = "OK"
     brand_agg.loc[
         (brand_agg["Stock_vs_Sales_Gap"] >= 12)
@@ -1081,16 +1060,13 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
         "Flag",
     ] = "DEAD / VERY SLOW"
 
-    # Rank brands within Branch + Category by monthly velocity
     brand_agg["Rank_by_Velocity"] = (
         brand_agg.groupby(["Branch", "LDA_Category"])["Clean_Monthly_Avg"]
         .rank(ascending=False, method="min")
         .astype(int)
     )
 
-    # --- 3. Recommendation sheet – what to stock more of ---
-    # For each Branch + Category, take the top 1-2 brands by velocity
-    # and list their best-selling models that still have room / are stocked out
+    # Recommendations (top brands' best models)
     top_brands = brand_agg[brand_agg["Rank_by_Velocity"] <= 2].copy()
 
     model_level = (
@@ -1112,11 +1088,8 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
         on=["Branch", "LDA_Category", "Brand"],
         how="inner",
     )
-
-    # Prefer models that are already selling well or are stocked out in strong brands
     recommendations = recommendations[
-        (recommendations["Monthly_Avg"] >= 0.8)
-        | (recommendations["Status"] == "Stockout")
+        (recommendations["Monthly_Avg"] >= 0.8) | (recommendations["Status"] == "Stockout")
     ].copy()
 
     recommendations["Action"] = "Monitor"
@@ -1142,7 +1115,7 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
         ascending=[True, True, True, False],
     )
 
-    # --- 4. Summary by Branch + Category (easy reading) ---
+    # Summary
     summary = (
         brand_agg.groupby(["Branch", "LDA_Category"])
         .agg(
@@ -1157,7 +1130,6 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
         .reset_index()
     )
 
-    # Best brand per Branch + Category
     best = (
         brand_agg.sort_values("Clean_Monthly_Avg", ascending=False)
         .groupby(["Branch", "LDA_Category"])
@@ -1171,7 +1143,6 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
     )
     summary = summary.merge(best, on=["Branch", "LDA_Category"], how="left")
 
-    # --- 5. Overstock detail (for action) ---
     overstock = brand_agg[brand_agg["Flag"].isin(["OVERSTOCKED vs DEMAND", "DEAD / VERY SLOW"])].copy()
     overstock = overstock.sort_values(
         ["Branch", "LDA_Category", "Stock_vs_Sales_Gap"], ascending=[True, True, False]
@@ -1184,89 +1155,326 @@ def build_brand_stock_vs_sales_report(df: pd.DataFrame) -> dict[str, pd.DataFram
         ),
         "3_Overstock_Flags": overstock,
         "4_Recommendations_What_to_Stock": recommendations,
-        "5_All_LDA_Detail": work,  # optional raw filtered data
+        "5_All_LDA_Detail": work,
     }
 
+# -------------------------------------------------
+# MODULE 4: Data Analysis & Insights  (uses demand_engine.py)
+# -------------------------------------------------
+from demand_engine import (
+    load_and_prepare_v2,
+    compute_status_v2,
+    build_enriched_sales_excel,
+    month_flag_summary,
+    plan_replenishment,
+    build_branch_order_book,
+    STATUS_COLORS,
+)
 
-# -----------------------------------------------------------------
-# UI integration – add as a new tab
-# -----------------------------------------------------------------
-with tab_brand_analysis:  # ← you need to add "🏷️ Brand Stock vs Sales" to the st.tabs list
-    st.subheader("Brand Stock vs Sales Analysis – TVs / Fridges / Washing Machines")
-    st.caption(
-        "Compares stock share vs sales share by Branch × Category × Brand. "
-        "Flags brands that are over-stocked relative to actual sell-out and "
-        "recommends higher-velocity brands / models to prioritise."
+
+def data_analysis():
+    module_header("📊🔍 Data Analysis & Insights", "Visual inventory intelligence across all branches", "analysis_back")
+
+    uploaded = st.file_uploader(
+        "Upload Excel file (Sales + Stocks sheets) - any number of months of sales",
+        type=["xlsx", "xls"],
+        key="analysis_upload",
     )
+    if uploaded is None:
+        st.info(
+            "Upload your Sales + Stocks Excel file. Sales can cover any number of months (3, 6, 12...): one column "
+            "per month, oldest on the left. No monthly-average column is needed - it is calculated for you."
+        )
+        return
 
-    brand_report = build_brand_stock_vs_sales_report(df)
+    with st.expander("⚙️ Month columns detected / columns to ignore", expanded=False):
+        ignore_txt = st.text_input("Columns to ignore (comma-separated, e.g. Price, Cost)", key="analysis_ignore")
+        status_txt = st.text_input(
+            "Supplier Product Status column name (only if it is not found automatically)",
+            key="analysis_status_col",
+        )
+        force_txt = st.text_input(
+            "Force these columns to be treated as months (comma-separated, only if a month is missed)",
+            key="analysis_force_months",
+        )
+    force_months = [c.strip() for c in force_txt.split(",") if c.strip()] if force_txt else []
+    exclude_cols = [c.strip() for c in ignore_txt.split(",") if c.strip()] if ignore_txt else []
 
-    if "Message" in brand_report:
-        st.warning(brand_report["Message"].iloc[0, 0])
-    else:
-        # Quick KPIs
-        summary_df = brand_report["1_Summary_Branch_Category"]
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Branches analysed", summary_df["Branch"].nunique())
-        c2.metric("Overstock flags", int(summary_df["Overstock_Flags"].sum()))
-        c3.metric("Opportunity flags", int(summary_df["Opportunity_Flags"].sum()))
-        c4.metric("Dead / very slow flags", int(summary_df["Dead_Flags"].sum()))
+    df, error = load_and_prepare_v2(
+        uploaded,
+        exclude_cols=exclude_cols,
+        status_col=(status_txt.strip() or None),
+        force_months=force_months,
+    )
+    if error:
+        st.error(error)
+        return
 
-        st.markdown("#### Branch × Category Summary")
-        st.dataframe(summary_df, use_container_width=True, height=280)
+    meta = dict(df.attrs)
+    months = meta["months"]
+    df = compute_status_v2(df)
+    df.attrs = {}
 
-        st.markdown("#### Brand Performance (Stock Share vs Sales Share)")
-        st.dataframe(
-            brand_report["2_Brand_Performance"][
-                [
-                    "Branch", "LDA_Category", "Brand",
-                    "Total_Stock", "Total_Sold", "Clean_Monthly_Avg",
-                    "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
-                    "Sell_Through_%", "Flag", "Rank_by_Velocity"
-                ]
-            ],
-            use_container_width=True,
-            height=380,
+    with st.expander(f"🗓️ {len(months)} month column(s) detected - click to check", expanded=len(months) <= 2):
+        st.write("Months used (oldest → newest): " + ", ".join(str(m) for m in months))
+        st.dataframe(meta["month_diagnostics"], use_container_width=True, height=250)
+    if len(months) <= 2:
+        st.warning(
+            f"Only {len(months)} month column(s) were detected. Open the box above to see why each column was "
+            "skipped, then type the missed month headers into 'Force these columns to be treated as months'."
         )
 
-        st.markdown("#### Over-stocked / Slow Brands (Action needed)")
-        if len(brand_report["3_Overstock_Flags"]) == 0:
-            st.success("No major overstock flags detected for LDA categories.")
+    st.caption(
+        f"Sales sheet **{meta['sales_sheet']}** · Stock sheet **{meta['stock_sheet']}** · "
+        f"**{len(months)} months** detected ({months[0]} → {months[-1]}). "
+        "Monthly average is availability-adjusted: stockout months excluded, promo / bulk spikes normalised, "
+        "EOL / discontinued items never counted as stockouts."
+    )
+    if meta.get("status_source"):
+        st.caption(
+            f"Supplier product status taken from: {meta['status_source']} "
+            f"({meta.get('status_rows_filled_by_lookup', 0):,} rows filled by item-code lookup)."
+        )
+
+    # ---------------- KPI Row ----------------
+    in_play = df[~df["Status"].isin(["EOL / Run-down", "No Stock / No Demand"])]
+    total_units_stock = int(df["Current_Stock"].sum())
+    total_units_sold = int(df["Total_Sold"].sum())
+    clean_per_month = float(df["Monthly_Avg"].sum())
+    stockout_pct = (in_play["Status"] == "Stockout").mean() * 100 if len(in_play) else 0
+    dead_pct = (in_play["Status"] == "Dead Stock").mean() * 100 if len(in_play) else 0
+
+    k1, k2, k3, k4, k5, k6, k7 = st.columns(7)
+    k1.metric("Products", f"{df['Product_Key'].nunique():,}")
+    k2.metric("Branches", f"{df['Branch'].nunique():,}")
+    k3.metric("Units in Stock", f"{total_units_stock:,}")
+    k4.metric(f"Units Sold ({len(months)} mths)", f"{total_units_sold:,}")
+    k5.metric("Clean Units / Month", f"{clean_per_month:,.0f}")
+    k6.metric("Stockout Rate", f"{stockout_pct:.1f}%")
+    k7.metric("Dead Stock Rate", f"{dead_pct:.1f}%")
+
+    st.markdown(
+        '<div class="insight-banner">💡 Use the tabs below to explore stock health, '
+        "branch performance, and the SKUs that matter most — the fast movers you can't "
+        "afford to let go out of stock.</div>",
+        unsafe_allow_html=True,
+    )
+
+    total_branches_all = df["Branch"].nunique()
+
+    (
+        tab_overview,
+        tab_bestsellers,
+        tab_dead,
+        tab_branch,
+        tab_aging,
+        tab_status_gaps,
+        tab_replenish,
+        tab_coverage,
+        tab_quality,
+        tab_plan,
+        tab_brand_analysis,
+    ) = st.tabs(
+        [
+            "📦 Stock Health Overview",
+            "⭐ Best Sellers & Stockout Risk",
+            "⚫ Dead & Slow Stock",
+            "🏬 Branch Performance",
+            "⏳ Stock Aging",
+            "🏷️ Availability Gaps",
+            "🔁 Replenishment Monitor",
+            "📶 Branch Coverage",
+            "🧪 Demand Quality",
+            "🛒 Order & Replenish",
+            "🏷️ Brand Stock vs Sales",
+        ]
+    )
+
+    # ---- Overview ----
+    with tab_overview:
+        status_counts = df["Status"].value_counts().reset_index()
+        status_counts.columns = ["Status", "Count"]
+
+        col1, col2 = st.columns([1, 1.4])
+        with col1:
+            fig_pie = px.pie(
+                status_counts,
+                names="Status",
+                values="Count",
+                hole=0.45,
+                title="Stock Status Distribution (SKU-Branch level)",
+                color="Status",
+                color_discrete_map=STATUS_COLORS,
+            )
+            fig_pie.update_layout(margin=dict(t=60, b=10, l=10, r=10))
+            st.plotly_chart(fig_pie, use_container_width=True)
+        with col2:
+            by_branch_status = df.groupby(["Branch", "Status"]).size().reset_index(name="Count")
+            fig_stack = px.bar(
+                by_branch_status,
+                x="Branch",
+                y="Count",
+                color="Status",
+                barmode="stack",
+                title="Stock Status by Branch",
+                color_discrete_map=STATUS_COLORS,
+            )
+            fig_stack.update_layout(margin=dict(t=60, b=10, l=10, r=10), xaxis_tickangle=-35)
+            st.plotly_chart(fig_stack, use_container_width=True)
+
+    # ---- Best Sellers & Stockout Risk ----
+    with tab_bestsellers:
+        product_summary = df.groupby(
+            ["Product_Key", "Brand", "ItemGroup1", "Model No"], as_index=False
+        ).agg(
+            Total_Sold=("Total_Sold", "sum"),
+            Clean_Monthly_Avg=("Monthly_Avg", "sum"),
+            Total_Stock=("Current_Stock", "sum"),
+            Branches_Stocked=("Current_Stock", lambda s: int((s > 0).sum())),
+        )
+        product_summary["Clean_Monthly_Avg"] = product_summary["Clean_Monthly_Avg"].round(0).astype(int)
+        product_summary["Branches_at_Stockout"] = (
+            df[df["Status"] == "Stockout"]
+            .groupby("Product_Key")["Branch"]
+            .nunique()
+            .reindex(product_summary["Product_Key"])
+            .fillna(0)
+            .values
+        )
+
+        top_n = st.slider("Show top N best sellers", 5, 30, 15, key="topn_bestsellers")
+        top_sellers = product_summary.sort_values("Clean_Monthly_Avg", ascending=False).head(top_n)
+
+        fig_top = px.bar(
+            top_sellers.sort_values("Clean_Monthly_Avg"),
+            x="Clean_Monthly_Avg",
+            y="Model No",
+            orientation="h",
+            color="Branches_at_Stockout",
+            color_continuous_scale="Reds",
+            title=f"Top {top_n} Best-Selling SKUs by clean monthly sales (colour = branches currently stocked out)",
+            hover_data=["Brand", "ItemGroup1", "Total_Sold", "Total_Stock"],
+        )
+        fig_top.update_layout(margin=dict(t=60, b=10, l=10, r=10))
+        st.plotly_chart(fig_top, use_container_width=True)
+
+        st.markdown("#### 🚨 Best Sellers That Can't Afford a Stockout")
+        st.caption(
+            "High-selling SKUs that are currently out of stock in one or more branches. "
+            "EOL / discontinued items are never listed here."
+        )
+        risk = top_sellers[top_sellers["Branches_at_Stockout"] > 0].sort_values(
+            ["Branches_at_Stockout", "Clean_Monthly_Avg"], ascending=[False, False]
+        )
+        if len(risk) == 0:
+            st.success("None of your top sellers are currently at risk of stockout. 🎉")
         else:
             st.dataframe(
-                brand_report["3_Overstock_Flags"][
+                risk[
                     [
-                        "Branch", "LDA_Category", "Brand",
-                        "Total_Stock", "Clean_Monthly_Avg",
-                        "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
-                        "Flag"
+                        "Brand",
+                        "ItemGroup1",
+                        "Model No",
+                        "Clean_Monthly_Avg",
+                        "Total_Sold",
+                        "Total_Stock",
+                        "Branches_Stocked",
+                        "Branches_at_Stockout",
                     ]
                 ],
                 use_container_width=True,
-                height=300,
+                height=350,
+            )
+            st.download_button(
+                "⬇️ Download Stockout-Risk Best Sellers",
+                data=to_excel_bytes({"Risk_Best_Sellers": risk}),
+                file_name=f"Best_Sellers_At_Risk_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
-        st.markdown("#### Recommendations – What to Stock More")
+    # ---- Dead & Slow Stock ----
+    with tab_dead:
+        dead_df = df[df["Status"].isin(["Dead Stock", "Slow-moving"])]
+        by_brand = dead_df.groupby(["Brand", "Status"], as_index=False)["Current_Stock"].sum()
+
+        col1, col2 = st.columns(2)
+        with col1:
+            fig_dead_brand = px.bar(
+                by_brand.sort_values("Current_Stock", ascending=False),
+                x="Brand",
+                y="Current_Stock",
+                color="Status",
+                title="Dead / Slow-moving Units by Brand",
+                color_discrete_map={"Dead Stock": "#374151", "Slow-moving": "#f59e0b"},
+            )
+            fig_dead_brand.update_layout(margin=dict(t=60, b=10, l=10, r=10), xaxis_tickangle=-35)
+            st.plotly_chart(fig_dead_brand, use_container_width=True)
+        with col2:
+            by_branch_dead = (
+                dead_df.groupby("Branch", as_index=False)["Current_Stock"]
+                .sum()
+                .sort_values("Current_Stock", ascending=False)
+            )
+            fig_dead_branch = px.bar(
+                by_branch_dead,
+                x="Branch",
+                y="Current_Stock",
+                title="Dead / Slow-moving Units by Branch",
+                color_discrete_sequence=["#7c3aed"],
+            )
+            fig_dead_branch.update_layout(margin=dict(t=60, b=10, l=10, r=10), xaxis_tickangle=-35)
+            st.plotly_chart(fig_dead_branch, use_container_width=True)
+
         st.dataframe(
-            brand_report["4_Recommendations_What_to_Stock"][
+            dead_df[
                 [
-                    "Branch", "LDA_Category", "Brand", "Model No",
-                    "Current_Stock", "Monthly_Avg", "Status",
-                    "Rank_by_Velocity", "Action"
+                    "Branch",
+                    "Brand",
+                    "ItemGroup1",
+                    "Model No",
+                    "Current_Stock",
+                    "Total_Sold",
+                    "Monthly_Avg",
+                    "Months_Cover",
+                    "Status",
                 ]
-            ],
+            ].sort_values("Current_Stock", ascending=False),
             use_container_width=True,
             height=350,
         )
 
-        # Download button
-        excel_bytes = to_excel_bytes(brand_report)
+    # ---- Branch Performance ----
+    with tab_branch:
+        branch_summary = (
+            df.groupby("Branch", as_index=False)
+            .agg(
+                Total_Sold=("Total_Sold", "sum"),
+                Clean_Monthly_Avg=("Monthly_Avg", "sum"),
+                Current_Stock=("Current_Stock", "sum"),
+                Stockouts=("Status", lambda s: (s == "Stockout").sum()),
+                Dead_Stock=("Status", lambda s: (s == "Dead Stock").sum()),
+            )
+            .sort_values("Total_Sold", ascending=False)
+        )
+        branch_summary["Clean_Monthly_Avg"] = branch_summary["Clean_Monthly_Avg"].round(0).astype(int)
+
+        fig_branch_sales = px.bar(
+            branch_summary,
+            x="Branch",
+            y="Total_Sold",
+            title="Total Units Sold by Branch",
+            color="Total_Sold",
+            color_continuous_scale="Teal",
+        )
+        fig_branch_sales.update_layout(margin=dict(t=60, b=10, l=10, r=10), xaxis_tickangle=-35)
+        st.plotly_chart(fig_branch_sales, use_container_width=True)
+
+        st.dataframe(branch_summary, use_container_width=True, height=350)
         st.download_button(
-            label="⬇️ Download Brand Stock vs Sales Analysis (Excel)",
-            data=excel_bytes,
-            file_name=f"Brand_Stock_vs_Sales_LDA_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+            "⬇️ Download Branch Performance Summary",
+            data=to_excel_bytes({"Branch_Performance": branch_summary}),
+            file_name=f"Branch_Performance_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="download_brand_analysis",
         )
 
     # ---- Stock Aging ----
@@ -1331,7 +1539,7 @@ with tab_brand_analysis:  # ← you need to add "🏷️ Brand Stock vs Sales" t
                     Branches_With_Stock=("Current_Stock", lambda s: int((s > 0).sum())),
                     Branches_Total=("Branch", "nunique"),
                 )
-                prod["Clean_Monthly_Avg"] = prod["Clean_Monthly_Avg"].round(1)
+                prod["Clean_Monthly_Avg"] = prod["Clean_Monthly_Avg"].round(0).astype(int)
                 prod["Branches_Without_Stock"] = prod["Branches_Total"] - prod["Branches_With_Stock"]
 
                 missing_map = (
@@ -1407,7 +1615,7 @@ with tab_brand_analysis:  # ← you need to add "🏷️ Brand Stock vs Sales" t
         candidates = candidates.merge(
             stock_by_product.rename("Branches_With_Stock_Elsewhere"), on="Product_Key", how="left"
         )
-        candidates["Monthly_Avg"] = candidates["Monthly_Avg"].round(1)
+        candidates["Monthly_Avg"] = candidates["Monthly_Avg"].round(0).astype(int)
 
         if len(candidates) == 0:
             st.success("No un-replenished, sold-out branch-SKUs detected. 🎉")
@@ -1461,11 +1669,22 @@ with tab_brand_analysis:  # ← you need to add "🏷️ Brand Stock vs Sales" t
         )
 
         coverage = df.groupby(
-            ["Product_Key", "Brand", "ItemGroup1", "Model No", "Supplier_Status"], as_index=False
+            ["Product_Key", "Brand", "ItemGroup1", "Model No", "Supplier_Status"],
+            as_index=False,
         ).agg(
             Branches_With_Stock=("Current_Stock", lambda s: int((s > 0).sum())),
+            Total_Units_In_Stock=("Current_Stock", "sum"),
             Total_Sold=("Total_Sold", "sum"),
         )
+        holding = (
+            df[df["Current_Stock"] > 0]
+            .groupby("Product_Key")["Branch"]
+            .apply(lambda s: ", ".join(sorted(set(s.astype(str)))))
+            .rename("Branches_Holding_Stock")
+        )
+        coverage = coverage.merge(holding, on="Product_Key", how="left")
+        coverage["Branches_Holding_Stock"] = coverage["Branches_Holding_Stock"].fillna("")
+        coverage["Total_Units_In_Stock"] = coverage["Total_Units_In_Stock"].astype(int)
         coverage["Total_Branches"] = total_branches_all
         low_coverage = coverage[coverage["Branches_With_Stock"] < threshold].sort_values(
             "Branches_With_Stock", ascending=True
@@ -1475,6 +1694,12 @@ with tab_brand_analysis:  # ← you need to add "🏷️ Brand Stock vs Sales" t
         m1.metric("Total SKUs", f"{coverage['Product_Key'].nunique():,}")
         m2.metric(f"SKUs Stocked in < {threshold} Branches", f"{len(low_coverage):,}")
         m3.metric("Total Branches in File", f"{total_branches_all}")
+
+        st.caption(
+            "**Branches_With_Stock** = how many branches currently hold at least 1 unit. "
+            "**Total_Units_In_Stock** = sum of all units across those branches. "
+            "If a model looks short, check **Branches_Holding_Stock** against your original sheet."
+        )
 
         if len(low_coverage) == 0:
             st.success(f"Every SKU is stocked in at least {threshold} branches. 🎉")
@@ -1498,8 +1723,10 @@ with tab_brand_analysis:  # ← you need to add "🏷️ Brand Stock vs Sales" t
                         "Model No",
                         "Supplier_Status",
                         "Branches_With_Stock",
+                        "Total_Units_In_Stock",
                         "Total_Branches",
                         "Total_Sold",
+                        "Branches_Holding_Stock",
                     ]
                 ],
                 use_container_width=True,
@@ -1704,6 +1931,81 @@ with tab_brand_analysis:  # ← you need to add "🏷️ Brand Stock vs Sales" t
                 mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             )
 
+    # ---- Brand Stock vs Sales ----
+    with tab_brand_analysis:
+        st.subheader("Brand Stock vs Sales Analysis – TVs / Fridges / Washing Machines")
+        st.caption(
+            "Compares stock share vs sales share by Branch × Category × Brand. "
+            "Flags brands that are over-stocked relative to actual sell-out and "
+            "recommends higher-velocity brands / models to prioritise."
+        )
+
+        brand_report = build_brand_stock_vs_sales_report(df)
+
+        if "Message" in brand_report:
+            st.warning(brand_report["Message"].iloc[0, 0])
+        else:
+            summary_df = brand_report["1_Summary_Branch_Category"]
+            b1, b2, b3, b4 = st.columns(4)
+            b1.metric("Branches analysed", summary_df["Branch"].nunique())
+            b2.metric("Overstock flags", int(summary_df["Overstock_Flags"].sum()))
+            b3.metric("Opportunity flags", int(summary_df["Opportunity_Flags"].sum()))
+            b4.metric("Dead / very slow flags", int(summary_df["Dead_Flags"].sum()))
+
+            st.markdown("#### Branch × Category Summary")
+            st.dataframe(summary_df, use_container_width=True, height=280)
+
+            st.markdown("#### Brand Performance (Stock Share vs Sales Share)")
+            st.dataframe(
+                brand_report["2_Brand_Performance"][
+                    [
+                        "Branch", "LDA_Category", "Brand",
+                        "Total_Stock", "Total_Sold", "Clean_Monthly_Avg",
+                        "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
+                        "Sell_Through_%", "Flag", "Rank_by_Velocity",
+                    ]
+                ],
+                use_container_width=True,
+                height=380,
+            )
+
+            st.markdown("#### Over-stocked / Slow Brands (Action needed)")
+            if len(brand_report["3_Overstock_Flags"]) == 0:
+                st.success("No major overstock flags detected for LDA categories.")
+            else:
+                st.dataframe(
+                    brand_report["3_Overstock_Flags"][
+                        [
+                            "Branch", "LDA_Category", "Brand",
+                            "Total_Stock", "Clean_Monthly_Avg",
+                            "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
+                            "Flag",
+                        ]
+                    ],
+                    use_container_width=True,
+                    height=300,
+                )
+
+            st.markdown("#### Recommendations – What to Stock More")
+            st.dataframe(
+                brand_report["4_Recommendations_What_to_Stock"][
+                    [
+                        "Branch", "LDA_Category", "Brand", "Model No",
+                        "Current_Stock", "Monthly_Avg", "Status",
+                        "Rank_by_Velocity", "Action",
+                    ]
+                ],
+                use_container_width=True,
+                height=350,
+            )
+
+            st.download_button(
+                label="⬇️ Download Brand Stock vs Sales Analysis (Excel)",
+                data=to_excel_bytes(brand_report),
+                file_name=f"Brand_Stock_vs_Sales_LDA_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                key="download_brand_analysis",
+            )
 
 # -------------------------------------------------
 # MODULE 5: Aged Stock Transfer
@@ -1857,6 +2159,8 @@ def aged_stock_transfer():
         mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         use_container_width=True,
     )
+
+
 # -------------------------------------------------
 # MODULE 6: Per Branch Transfer
 # -------------------------------------------------
@@ -2172,9 +2476,9 @@ def per_branch_transfer():
             use_container_width=True
         )
 
-
     except Exception as exc:
         st.error(f"Could not process the workbook: {exc}")
+
 
 # -------------------------------------------------
 # Router
