@@ -126,6 +126,14 @@ st.markdown("""
         color: #e5e7eb !important;
     }
 
+    /* keep alert boxes (warning / info / success / error) readable */
+    div[data-testid="stAlert"] p,
+    div[data-testid="stAlert"] span,
+    div[data-testid="stAlert"] div,
+    div[data-testid="stAlert"] li {
+        color: #1f2937 !important;
+    }
+
     .user-badge {
         background: #ccfbf1;
         color: #0d9488;
@@ -978,16 +986,29 @@ def _is_lda_category(item_group):
     return None
 
 
-def build_brand_stock_vs_sales_report(df):
-    """Brand analysis focused on TVs, Fridges and Washing Machines."""
+def _category_of(item_group):
+    """Product-type keywords (TV / FRIDGE / WASHING MACHINE) if present,
+    otherwise the ItemGroup1 value itself (e.g. LDA, MDA, SDA)."""
+    mapped = _is_lda_category(item_group)
+    if mapped:
+        return mapped
+    txt = str(item_group).strip().upper()
+    return txt if txt and txt != "NAN" else "UNSPECIFIED"
+
+
+def build_brand_stock_vs_sales_report(df, categories=None):
+    """Brand stock-share vs sales-share analysis per Branch x Category x Brand.
+    Category = TV / FRIDGE / WASHING MACHINE when ItemGroup1 says so,
+    otherwise the ItemGroup1 value itself (LDA, MDA, SDA ...)."""
     work = df.copy()
-    work["LDA_Category"] = work["ItemGroup1"].apply(_is_lda_category)
-    work = work[work["LDA_Category"].notna()].copy()
+    work["LDA_Category"] = work["ItemGroup1"].apply(_category_of)
+    if categories:
+        work = work[work["LDA_Category"].isin(categories)].copy()
 
     if work.empty:
         return {
             "Message": pd.DataFrame({
-                "Note": ["No TVs / Fridges / Washing Machines found in ItemGroup1."]
+                "Note": ["No rows found for the selected categories."]
             })
         }
 
@@ -1001,7 +1022,7 @@ def build_brand_stock_vs_sales_report(df):
             Clean_Monthly_Avg=("Monthly_Avg", "sum"),
             Stockout_SKUs=("Status", lambda s: (s == "Stockout").sum()),
             Dead_SKUs=("Status", lambda s: (s == "Dead Stock").sum()),
-            Avg_Months_Cover=("Months_Cover", "mean"),
+            Avg_Months_Cover=("Months_Cover", lambda s: s[s < 999].mean() if (s < 999).any() else np.nan),
         )
     )
     brand_agg["Clean_Monthly_Avg"] = brand_agg["Clean_Monthly_Avg"].round(1)
@@ -1933,14 +1954,26 @@ def data_analysis():
 
     # ---- Brand Stock vs Sales ----
     with tab_brand_analysis:
-        st.subheader("Brand Stock vs Sales Analysis – TVs / Fridges / Washing Machines")
+        st.subheader("Brand Stock vs Sales Analysis")
         st.caption(
             "Compares stock share vs sales share by Branch × Category × Brand. "
             "Flags brands that are over-stocked relative to actual sell-out and "
             "recommends higher-velocity brands / models to prioritise."
         )
 
-        brand_report = build_brand_stock_vs_sales_report(df)
+        available_cats = sorted(df["ItemGroup1"].apply(_category_of).unique().tolist())
+        default_cats = ["LDA"] if "LDA" in available_cats else available_cats
+        selected_cats = st.multiselect(
+            "Categories to analyse (ItemGroup1 values; TV / Fridge / Washing Machine are split out if named in ItemGroup1)",
+            available_cats,
+            default=default_cats,
+            key="brand_cats",
+        )
+        if not selected_cats:
+            st.info("Select at least one category to see the brand analysis.")
+            brand_report = {"Message": pd.DataFrame({"Note": ["No category selected."]})}
+        else:
+            brand_report = build_brand_stock_vs_sales_report(df, selected_cats)
 
         if "Message" in brand_report:
             st.warning(brand_report["Message"].iloc[0, 0])
@@ -1971,7 +2004,7 @@ def data_analysis():
 
             st.markdown("#### Over-stocked / Slow Brands (Action needed)")
             if len(brand_report["3_Overstock_Flags"]) == 0:
-                st.success("No major overstock flags detected for LDA categories.")
+                st.success("No major overstock flags detected for the selected categories.")
             else:
                 st.dataframe(
                     brand_report["3_Overstock_Flags"][
