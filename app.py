@@ -5,6 +5,7 @@ import plotly.express as px
 from io import BytesIO
 from datetime import datetime
 import re
+import html
 import math
 import warnings
 warnings.filterwarnings("ignore")
@@ -13,7 +14,7 @@ st.set_page_config(
     page_title="StockFlow Retail",
     page_icon="📦",
     layout="wide",
-    initial_sidebar_state="collapsed"
+    initial_sidebar_state="expanded"
 )
 
 # -------------------------------------------------
@@ -22,23 +23,47 @@ st.set_page_config(
 st.markdown("""
 <style>
     :root {
-        --primary: #0d9488;      /* teal */
-        --primary-dark: #0f766e;
-        --accent: #f59e0b;       /* amber */
-        --danger: #dc2626;
-        --success: #16a34a;
-        --purple: #7c3aed;
+        --primary: #14b8a6;
+        --primary-dark: #0d9488;
+        --accent: #f59e0b;
+        --bg1: #06161d;
+        --bg2: #0b2a35;
+        --surface: rgba(255, 255, 255, 0.06);
+        --surface-hover: rgba(20, 184, 166, 0.12);
+        --border: rgba(255, 255, 255, 0.12);
+        --muted: #9ca3af;
+        --text: #f3f4f6;
     }
 
+    /* ---------- Page ---------- */
     .stApp {
-        background: linear-gradient(rgba(8, 30, 38, 0.85), rgba(9, 40, 48, 0.90)),
-                    url('https://images.unsplash.com/photo-1553413077-190083f2a6a5?ixlib=rb-4.0.3&auto=format&fit=crop&w=1920&q=80');
-        background-size: cover;
-        background-position: center;
+        background:
+            radial-gradient(1100px 600px at 8% -10%, rgba(20, 184, 166, 0.20), transparent 60%),
+            radial-gradient(900px 500px at 100% 0%, rgba(245, 158, 11, 0.08), transparent 55%),
+            linear-gradient(160deg, var(--bg1), var(--bg2));
         background-attachment: fixed;
     }
-    #MainMenu, footer, header {visibility: hidden;}
+    #MainMenu, footer, [data-testid="stToolbar"], [data-testid="stDecoration"] { visibility: hidden; }
+    header[data-testid="stHeader"] { background: transparent; }
+    .block-container { padding-top: 2rem; padding-bottom: 3rem; }
 
+    /* ---------- Text ---------- */
+    h1, h2, h3, h4, h5, h6, p, span, div, label, li { color: var(--text) !important; }
+    [data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] * { color: var(--muted) !important; }
+
+    /* Elements with light backgrounds keep dark text */
+    .login-card, .login-card * { color: #1f2937 !important; }
+    div[data-testid="stAlert"], div[data-testid="stAlert"] * { color: #1f2937 !important; }
+    div[data-baseweb="popover"], div[data-baseweb="popover"] *,
+    ul[role="listbox"], ul[role="listbox"] * { color: #111827 !important; }
+    div[data-baseweb="select"] *, div[data-baseweb="input"] *, input, textarea { color: #111827 !important; }
+    .stTextInput > div > div > input {
+        background-color: #ffffff !important;
+        border: 1.5px solid #d1d5db !important;
+        border-radius: 8px !important;
+    }
+
+    /* ---------- Login ---------- */
     .login-card {
         background: rgba(255, 255, 255, 0.97);
         border-radius: 20px;
@@ -47,115 +72,142 @@ st.markdown("""
         border-top: 6px solid var(--primary);
         max-width: 440px;
         margin: 0 auto;
-        backdrop-filter: blur(8px);
     }
 
-    .module-card {
-        background: rgba(255, 255, 255, 0.96);
-        border-radius: 18px;
-        padding: 1.9rem 1.5rem;
-        box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.28);
-        border: 1px solid rgba(255,255,255,0.35);
-        transition: all 0.28s ease;
-        height: 100%;
-        text-align: center;
-        backdrop-filter: blur(6px);
+    /* ---------- Sidebar ---------- */
+    section[data-testid="stSidebar"] {
+        background: linear-gradient(180deg, #05141b 0%, #0a2530 100%);
+        border-right: 1px solid var(--border);
     }
-    .module-card:hover {
-        transform: translateY(-8px);
-        box-shadow: 0 25px 35px -5px rgba(13, 148, 136, 0.35);
-        border-color: #5eead4;
-        background: rgba(240, 253, 250, 0.98);
+    .sb-brand { font-size: 1.55rem; font-weight: 800; letter-spacing: 0.3px; margin-bottom: 0; }
+    .sb-sub { font-size: 0.8rem; color: var(--muted) !important; margin-bottom: 0.9rem; }
+    .sb-user {
+        background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+        padding: 0.55rem 0.8rem; font-size: 0.88rem; margin-bottom: 0.4rem;
+    }
+    .sb-label {
+        font-size: 0.7rem; font-weight: 700; letter-spacing: 1.4px; color: var(--muted) !important;
+        margin: 1rem 0 0.35rem 0.2rem;
+    }
+    .sb-chip {
+        background: rgba(22, 163, 74, 0.15); border: 1px solid rgba(74, 222, 128, 0.45);
+        border-radius: 10px; padding: 0.5rem 0.7rem; font-size: 0.82rem; margin-top: 0.4rem;
+        word-break: break-word;
+    }
+    .sb-chip small { color: var(--muted) !important; }
+
+    /* Navigation radio rendered as a menu */
+    section[data-testid="stSidebar"] div[role="radiogroup"] { gap: 0.2rem; }
+    section[data-testid="stSidebar"] div[role="radiogroup"] label {
+        padding: 0.55rem 0.8rem; border-radius: 10px; width: 100%;
+        border: 1px solid transparent; transition: all 0.18s ease; cursor: pointer;
+    }
+    section[data-testid="stSidebar"] div[role="radiogroup"] label:hover {
+        background: var(--surface-hover); border-color: var(--border);
+    }
+    section[data-testid="stSidebar"] div[role="radiogroup"] label:has(input:checked) {
+        background: linear-gradient(90deg, rgba(20,184,166,0.30), rgba(20,184,166,0.10));
+        border-color: rgba(94, 234, 212, 0.55); font-weight: 700;
+    }
+    section[data-testid="stSidebar"] div[role="radiogroup"] label > div:first-child { display: none; }
+
+    /* ---------- Banner (module header) ---------- */
+    .sf-banner {
+        display: flex; justify-content: space-between; align-items: center; gap: 1rem; flex-wrap: wrap;
+        background: linear-gradient(90deg, rgba(20,184,166,0.22), rgba(255,255,255,0.05));
+        border: 1px solid var(--border); border-radius: 16px;
+        padding: 1.1rem 1.4rem; margin-bottom: 1.2rem;
+    }
+    .sf-banner-title { font-size: 1.6rem; font-weight: 800; }
+    .sf-banner-cap { font-size: 0.92rem; color: var(--muted) !important; margin-top: 0.15rem; }
+    .sf-pill {
+        background: rgba(0, 0, 0, 0.30); border: 1px solid var(--border); border-radius: 999px;
+        padding: 0.3rem 0.85rem; font-size: 0.82rem; white-space: nowrap;
     }
 
+    /* ---------- Home ---------- */
+    .sf-hero { margin-bottom: 1.2rem; }
+    .sf-hero-title { font-size: 2.1rem; font-weight: 800; }
+    .sf-hero-title span { color: #5eead4 !important; }
+    .sf-hero-sub { color: var(--muted) !important; font-size: 1.02rem; margin-top: 0.2rem; }
+    .sf-step {
+        background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+        padding: 0.85rem 1rem; font-size: 0.92rem; height: 100%;
+    }
+    .sf-step b { color: #5eead4 !important; }
+    .sf-card {
+        background: var(--surface); border: 1px solid var(--border); border-radius: 18px;
+        padding: 1.5rem 1.3rem; text-align: center; height: 100%;
+        transition: all 0.25s ease; backdrop-filter: blur(6px);
+    }
+    .sf-card:hover {
+        transform: translateY(-6px); border-color: #5eead4; background: var(--surface-hover);
+        box-shadow: 0 18px 30px -10px rgba(20, 184, 166, 0.35);
+    }
+    .sf-card h3 { margin: 0.4rem 0 0.25rem 0; font-size: 1.15rem; }
+    .sf-card p { color: var(--muted) !important; font-size: 0.9rem; margin: 0; }
     .logo-circle {
-        width: 80px; height: 80px; border-radius: 50%;
+        width: 72px; height: 72px; border-radius: 50%;
         display: flex; align-items: center; justify-content: center;
-        font-size: 1.9rem; margin: 0 auto 1.1rem auto;
+        font-size: 1.7rem; margin: 0 auto 0.8rem auto;
+    }
+    .transfer { background: rgba(20, 184, 166, 0.20); }
+    .health   { background: rgba(34, 197, 94, 0.20); }
+    .lpo      { background: rgba(249, 115, 22, 0.20); }
+    .analysis { background: rgba(124, 58, 237, 0.25); }
+    .aged     { background: rgba(245, 158, 11, 0.22); }
+
+    .sf-empty {
+        background: var(--surface); border: 1px dashed rgba(94, 234, 212, 0.55); border-radius: 16px;
+        padding: 1.6rem 1.8rem; text-align: center; margin-top: 0.5rem;
+    }
+    .sf-empty .big { font-size: 2.2rem; }
+    .sf-empty .hint { color: var(--muted) !important; font-size: 0.9rem; margin-top: 0.5rem; }
+
+    /* ---------- Buttons ---------- */
+    .stButton > button, .stDownloadButton > button, [data-testid="stFileUploaderDropzone"] button {
+        background: var(--primary-dark) !important; color: #ffffff !important;
+        border: none !important; border-radius: 10px !important; font-weight: 600 !important;
+        transition: all 0.18s ease;
+    }
+    .stButton > button:hover, .stDownloadButton > button:hover,
+    [data-testid="stFileUploaderDropzone"] button:hover {
+        background: var(--primary) !important; transform: translateY(-1px);
     }
 
-    .transfer  { background: #ccfbf1; color: #0d9488; }
-    .health    { background: #dcfce7; color: #16a34a; }
-    .lpo       { background: #ffedd5; color: #ea580c; }
-    .analysis  { background: #ede9fe; color: #7c3aed; }
-    .aged      { background: #fef3c7; color: #d97706; }
-
-    .stButton > button {
-        background: var(--primary) !important;
-        color: white !important;
-        border: none !important;
-        border-radius: 10px !important;
-        font-weight: 600 !important;
-    }
-    .stButton > button:hover {
-        background: var(--primary-dark) !important;
-    }
-
-    /* metric cards */
-    div[data-testid="stMetric"] {
-        background: rgba(255,255,255,0.08);
-        border: 1px solid rgba(255,255,255,0.18);
-        border-radius: 14px;
-        padding: 0.8rem 1rem;
-    }
-    div[data-testid="stMetricValue"] { color: #5eead4 !important; }
-
-    h1, h2, h3, h4, h5, h6, p, span, div, label {
-        color: #f3f4f6 !important;
-    }
-
-    .login-card h1, .login-card h2, .login-card h3,
-    .login-card h4, .login-card h5, .login-card p,
-    .login-card label, .login-card span, .login-card div {
-        color: #1f2937 !important;
-    }
-
-    .module-card h1, .module-card h2, .module-card h3,
-    .module-card h4, .module-card p, .module-card span {
-        color: #1f2937 !important;
-    }
-
-    .stTextInput > div > div > input {
-        background-color: #ffffff !important;
-        color: #111827 !important;
-        border: 1.5px solid #d1d5db !important;
-        border-radius: 8px !important;
-    }
-
+    /* ---------- Tabs as pills ---------- */
+    div[data-baseweb="tab-list"] { gap: 0.35rem; flex-wrap: wrap; }
     button[data-baseweb="tab"] {
-        color: #e5e7eb !important;
+        color: #e5e7eb !important; border-radius: 10px 10px 0 0; padding: 0.5rem 0.9rem;
     }
+    button[data-baseweb="tab"]:hover { background: var(--surface-hover); }
+    button[data-baseweb="tab"][aria-selected="true"] { background: rgba(20, 184, 166, 0.20); }
+    button[data-baseweb="tab"][aria-selected="true"] * { color: #5eead4 !important; font-weight: 700; }
+    div[data-baseweb="tab-highlight"] { background-color: #5eead4 !important; }
 
-    /* keep alert boxes (warning / info / success / error) readable */
-    div[data-testid="stAlert"] p,
-    div[data-testid="stAlert"] span,
-    div[data-testid="stAlert"] div,
-    div[data-testid="stAlert"] li {
-        color: #1f2937 !important;
+    /* ---------- Metrics, expanders, uploader ---------- */
+    div[data-testid="stMetric"] {
+        background: var(--surface); border: 1px solid var(--border);
+        border-radius: 14px; padding: 0.8rem 1rem;
+    }
+    div[data-testid="stMetricValue"], div[data-testid="stMetricValue"] * { color: #5eead4 !important; }
+    div[data-testid="stExpander"] {
+        background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    }
+    [data-testid="stFileUploaderDropzone"] {
+        background: var(--surface); border: 1px dashed rgba(94, 234, 212, 0.55); border-radius: 12px;
     }
 
     .user-badge {
-        background: #ccfbf1;
-        color: #0d9488;
-        padding: 3px 10px;
-        border-radius: 20px;
-        font-size: 0.8rem;
-        font-weight: 600;
+        background: #ccfbf1; color: #0d9488 !important; padding: 2px 9px;
+        border-radius: 20px; font-size: 0.72rem; font-weight: 700;
     }
-
     .insight-banner {
-        background: rgba(13, 148, 136, 0.18);
-        border-left: 4px solid var(--primary);
-        border-radius: 10px;
-        padding: 0.8rem 1.1rem;
-        margin-bottom: 1rem;
+        background: rgba(20, 184, 166, 0.16); border-left: 4px solid var(--primary);
+        border-radius: 10px; padding: 0.8rem 1.1rem; margin-bottom: 1rem;
     }
-
     .footer-text {
-        text-align: center;
-        color: #d1d5db !important;
-        font-size: 0.95rem;
-        margin-top: 2.5rem;
+        text-align: center; color: #d1d5db !important; font-size: 0.95rem; margin-top: 2.5rem;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -180,8 +232,8 @@ if "authenticated" not in st.session_state:
     st.session_state.authenticated = False
 if "username" not in st.session_state:
     st.session_state.username = None
-if "module" not in st.session_state:
-    st.session_state.module = None
+if "nav" not in st.session_state:
+    st.session_state.nav = "home"
 
 def is_strong_password(pw: str) -> bool:
     if len(pw) < 6:
@@ -194,6 +246,10 @@ def is_strong_password(pw: str) -> bool:
 # Login Page
 # -------------------------------------------------
 def login_page():
+    st.markdown(
+        "<style>section[data-testid='stSidebar'], [data-testid='stSidebarCollapsedControl'] {display:none !important;}</style>",
+        unsafe_allow_html=True,
+    )
     st.markdown("<br><br>", unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 1.4, 1])
 
@@ -264,218 +320,242 @@ def login_page():
         st.markdown('<div class="footer-text">Created by Joseph in 2026</div>', unsafe_allow_html=True)
 
 # -------------------------------------------------
+# Navigation + shared workbook
+# -------------------------------------------------
+NAV_ITEMS = [
+    ("home", "🏠  Home"),
+    ("transfer", "🚚  Transfer Hub"),
+    ("health", "❤️  Stock Health"),
+    ("lpo", "📄  Smart LPO"),
+    ("analysis", "📊  Data Analysis & Insights"),
+    ("aged", "🕰️  Aged Stock Transfer"),
+    ("branch_transfer", "🔄  Per Branch Transfer"),
+    ("account", "👤  Account & Users"),
+]
+NAV_LABELS = dict(NAV_ITEMS)
+
+
+def goto(page):
+    """Callback used by the Home cards to switch module."""
+    st.session_state.nav = page
+
+
+def do_logout():
+    for key in ["authenticated", "username", "nav", "global_upload"]:
+        st.session_state.pop(key, None)
+
+
+def get_workbook():
+    """The workbook uploaded once in the sidebar, as a fresh BytesIO (or None)."""
+    up = st.session_state.get("global_upload")
+    if up is None:
+        return None
+    buf = BytesIO(up.getvalue())
+    buf.name = up.name
+    return buf
+
+
+def render_sidebar():
+    user = html.escape(str(st.session_state.username))
+    with st.sidebar:
+        st.markdown(
+            '<div class="sb-brand">📦 StockFlow</div>'
+            '<div class="sb-sub">Retail Inventory Intelligence</div>'
+            f'<div class="sb-user"><span class="user-badge">SIGNED IN</span>&nbsp; <b>{user}</b></div>',
+            unsafe_allow_html=True,
+        )
+
+        st.markdown('<div class="sb-label">MODULES</div>', unsafe_allow_html=True)
+        st.radio(
+            "Navigation",
+            [k for k, _ in NAV_ITEMS],
+            format_func=lambda k: NAV_LABELS[k],
+            key="nav",
+            label_visibility="collapsed",
+        )
+
+        st.markdown('<div class="sb-label">WORKBOOK (UPLOAD ONCE)</div>', unsafe_allow_html=True)
+        st.file_uploader(
+            "Sales + Stocks workbook",
+            type=["xlsx", "xls"],
+            key="global_upload",
+            label_visibility="collapsed",
+            help="Upload your Excel file once. Every module reads from it - no need to upload again.",
+        )
+        wb = get_workbook()
+        if wb is not None:
+            sheets = _sheet_names(wb.getvalue())
+            sheet_txt = ", ".join(html.escape(str(s)) for s in sheets[:6]) or "no sheets found"
+            st.markdown(
+                f'<div class="sb-chip">✅ <b>{html.escape(wb.name)}</b><br>'
+                f'<small>{len(sheets)} sheet(s): {sheet_txt}</small></div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.caption("No workbook loaded yet. Modules will ask for one.")
+
+        st.markdown("---")
+        st.button("Logout", use_container_width=True, on_click=do_logout, key="sb_logout")
+
+
+# -------------------------------------------------
 # Home Page
 # -------------------------------------------------
+MODULE_CARDS = [
+    ("transfer", "transfer", "🚚📦", "Transfer Hub", "Inter-branch stock transfers"),
+    ("health", "health", "❤️", "Stock Health", "Overstock • Dead stock • Stockouts"),
+    ("lpo", "lpo", "📄📋", "Smart LPO", "Automated Local Purchase Orders"),
+    ("analysis", "analysis", "📊🔍", "Data Analysis & Insights", "Visual inventory intelligence & reports"),
+    ("aged", "aged", "🕰️📦", "Aged Stock Transfer", "Redeploy aged stock to top-selling branches"),
+    ("branch_transfer", "transfer", "🔄🏬", "Per Branch Transfer", "Move non-sellers to branches with proven demand"),
+]
+
+
 def home_page():
-    col_left, col_right = st.columns([5, 1])
-    with col_left:
-        st.markdown(f"""
-        <h2 style="margin-bottom:0; color:#ffffff !important;">Welcome back,
-        <span style="color:#5eead4;">{st.session_state.username}</span></h2>
-        <p style="color:#e5e7eb !important;">Select a module or manage your account</p>
-        """, unsafe_allow_html=True)
-    with col_right:
-        if st.button("Logout", use_container_width=True):
-            for key in ["authenticated", "username", "module"]:
-                if key in st.session_state:
-                    del st.session_state[key]
-            st.rerun()
+    user = html.escape(str(st.session_state.username))
+    st.markdown(
+        f'<div class="sf-hero"><div class="sf-hero-title">Welcome back, <span>{user}</span></div>'
+        '<div class="sf-hero-sub">Upload your workbook once, then move between modules from the menu - '
+        'no re-uploading.</div></div>',
+        unsafe_allow_html=True,
+    )
 
-    st.markdown("---")
+    s1, s2, s3 = st.columns(3, gap="medium")
+    s1.markdown('<div class="sf-step"><b>1 · Upload</b><br>Add your Sales + Stocks workbook in the sidebar.</div>', unsafe_allow_html=True)
+    s2.markdown('<div class="sf-step"><b>2 · Choose</b><br>Pick a module from the menu or the cards below.</div>', unsafe_allow_html=True)
+    s3.markdown('<div class="sf-step"><b>3 · Download</b><br>Review the results and export the Excel report.</div>', unsafe_allow_html=True)
 
-    # Row 1
-    c1, c2, c3 = st.columns(3, gap="large")
+    wb = get_workbook()
+    st.write("")
+    if wb is None:
+        st.info("📁 No workbook loaded yet. Use the **Workbook** box in the sidebar (open it with the » arrow at the top-left on small screens).")
+    else:
+        st.success(f"📁 Workbook ready: **{wb.name}**. Open any module below.")
 
-    with c1:
-        st.markdown("""
-        <div class="module-card">
-            <div class="logo-circle transfer">🚚📦🚚</div>
-            <h3 style="margin:0.5rem 0;">Transfer Hub</h3>
-            <p style="color:#6b7280; font-size:0.95rem;">Inter-branch stock transfers</p>
-        </div>
-        """, unsafe_allow_html=True)
-        st.write("")
-        if st.button("Open Transfer Hub →", key="btn_transfer", use_container_width=True):
-            st.session_state.module = "transfer"
-            st.rerun()
+    st.markdown("### Modules")
+    for start in range(0, len(MODULE_CARDS), 3):
+        cols = st.columns(3, gap="large")
+        for col, (key, css, emoji, title, desc) in zip(cols, MODULE_CARDS[start:start + 3]):
+            with col:
+                st.markdown(
+                    f'<div class="sf-card"><div class="logo-circle {css}">{emoji}</div>'
+                    f'<h3>{title}</h3><p>{desc}</p></div>',
+                    unsafe_allow_html=True,
+                )
+                st.write("")
+                st.button(f"Open {title} →", key=f"home_{key}", use_container_width=True, on_click=goto, args=(key,))
+        st.markdown("<br>", unsafe_allow_html=True)
 
-    with c2:
-        st.markdown("""
-        <div class="module-card">
-            <div class="logo-circle health">❤️</div>
-            <h3 style="margin:0.5rem 0;">Stock Health</h3>
-            <p style="color:#6b7280; font-size:0.95rem;">Overstock • Dead stock • Stockouts</p>
-        </div>
-        """, unsafe_allow_html=True)
-        st.write("")
-        if st.button("Open Stock Health →", key="btn_health", use_container_width=True):
-            st.session_state.module = "health"
-            st.rerun()
 
-    with c3:
-        st.markdown("""
-        <div class="module-card">
-            <div class="logo-circle lpo">📄📋</div>
-            <h3 style="margin:0.5rem 0;">Smart LPO</h3>
-            <p style="color:#6b7280; font-size:0.95rem;">Automated Local Purchase Orders</p>
-        </div>
-        """, unsafe_allow_html=True)
-        st.write("")
-        if st.button("Open Smart LPO →", key="btn_lpo", use_container_width=True):
-            st.session_state.module = "lpo"
-            st.rerun()
+# -------------------------------------------------
+# Account Page
+# -------------------------------------------------
+def account_page():
+    module_header("👤 Account & Users", "Update your login, see registered users, and (admin) manage passwords", "account_back")
 
-    st.markdown("<br>", unsafe_allow_html=True)
+    tab1, tab2, tab3 = st.tabs(["👤 My Account", "👥 Users", "🔑 Admin Panel"])
 
-    # Row 2
-    c4, c5, c6 = st.columns(3, gap="large")
+    with tab1:
+        st.markdown("#### Update Username or Password")
+        with st.form("update_account"):
+            st.write(f"Current username: **{st.session_state.username}**")
+            new_username = st.text_input("New Username (leave blank to keep current)")
+            current_pw = st.text_input("Current Password", type="password")
+            new_pw = st.text_input("New Password (leave blank to keep current)", type="password")
+            confirm_pw = st.text_input("Confirm New Password", type="password")
 
-    with c4:
-        st.markdown("""
-        <div class="module-card">
-            <div class="logo-circle analysis">📊🔍</div>
-            <h3 style="margin:0.5rem 0;">Data Analysis & Insights</h3>
-            <p style="color:#6b7280; font-size:0.95rem;">Visual inventory intelligence & reports</p>
-        </div>
-        """, unsafe_allow_html=True)
-        st.write("")
-        if st.button("Open Data Analysis →", key="btn_analysis", use_container_width=True):
-            st.session_state.module = "analysis"
-            st.rerun()
-
-    with c5:
-        st.markdown("""
-        <div class="module-card">
-            <div class="logo-circle aged">🕰️📦</div>
-            <h3 style="margin:0.5rem 0;">Aged Stock Transfer</h3>
-            <p style="color:#6b7280; font-size:0.95rem;">Redeploy aged stock to top-selling branches</p>
-        </div>
-        """, unsafe_allow_html=True)
-        st.write("")
-        if st.button("Open Aged Stock Transfer →", key="btn_aged", use_container_width=True):
-            st.session_state.module = "aged"
-            st.rerun()
-
-    with c6:
-        st.markdown("""
-        <div class="module-card">
-            <div class="logo-circle transfer">🔄🏬</div>
-            <h3 style="margin:0.5rem 0;">Per Branch Transfer</h3>
-            <p style="color:#6b7280; font-size:0.95rem;">Move non-sellers to branches with proven demand</p>
-        </div>
-        """, unsafe_allow_html=True)
-        st.write("")
-        if st.button("Open Per Branch Transfer →", key="btn_branch_transfer", use_container_width=True):
-            st.session_state.module = "branch_transfer"
-            st.rerun()
-
-    st.markdown("<br>", unsafe_allow_html=True)
-
-    st.markdown("### Account & Users")
-    left, center, right = st.columns([1, 2.4, 1])
-
-    with center:
-        tab1, tab2, tab3 = st.tabs(["👤 My Account", "👥 Users", "🔑 Admin Panel"])
-
-        with tab1:
-            st.markdown("#### Update Username or Password")
-            with st.form("update_account"):
-                st.write(f"Current username: **{st.session_state.username}**")
-                new_username = st.text_input("New Username (leave blank to keep current)")
-                current_pw = st.text_input("Current Password", type="password")
-                new_pw = st.text_input("New Password (leave blank to keep current)", type="password")
-                confirm_pw = st.text_input("Confirm New Password", type="password")
-
-                if st.form_submit_button("Save Changes", use_container_width=True):
-                    user = st.session_state.username
-                    if st.session_state.users.get(user) != current_pw:
-                        st.error("Current password is incorrect")
-                    else:
-                        if new_pw:
-                            if new_pw != confirm_pw:
-                                st.error("New passwords do not match")
-                            elif not is_strong_password(new_pw):
-                                st.error("Password must contain letters and numbers (min 6 characters)")
-                            else:
-                                st.session_state.users[user] = new_pw
-                                st.success("Password updated successfully!")
-                        if new_username and new_username != user:
-                            if new_username in st.session_state.users:
-                                st.error("That username is already taken")
-                            else:
-                                st.session_state.users[new_username] = st.session_state.users.pop(user)
-                                st.session_state.username = new_username
-                                st.success(f"Username changed to **{new_username}**")
-                                st.rerun()
-
-        with tab2:
-            st.markdown("#### Registered Users")
-            for user in list(st.session_state.users.keys()):
-                if user == st.session_state.username:
-                    st.markdown(f"""
-                    <div style="padding:10px 15px; background:#ccfbf1; border-radius:10px; margin-bottom:8px; color:#1f2937 !important;">
-                        <span class="user-badge">YOU</span> &nbsp; <b>{user}</b>
-                    </div>
-                    """, unsafe_allow_html=True)
+            if st.form_submit_button("Save Changes", use_container_width=True):
+                user = st.session_state.username
+                if st.session_state.users.get(user) != current_pw:
+                    st.error("Current password is incorrect")
                 else:
-                    st.markdown(f"""
-                    <div style="padding:10px 15px; background:#f3f4f6; border-radius:10px; margin-bottom:8px; color:#1f2937 !important;">
-                        <b>{user}</b>
-                    </div>
-                    """, unsafe_allow_html=True)
-
-        with tab3:
-            if st.session_state.username != "Administrator":
-                st.warning("Only the Administrator can access this panel.")
-            else:
-                st.markdown("#### Admin Panel")
-
-                st.markdown("##### Pending Password Reset Requests")
-                if not st.session_state.pending_resets:
-                    st.info("No pending reset requests.")
-                else:
-                    for user in st.session_state.pending_resets[:]:
-                        col_a, col_b = st.columns([3, 1])
-                        with col_a:
-                            st.write(f"**{user}** requested a password reset")
-                        with col_b:
-                            if st.button("Clear", key=f"clear_{user}"):
-                                st.session_state.pending_resets.remove(user)
-                                st.rerun()
-
-                st.markdown("---")
-                st.markdown("##### Reset Any User Password")
-                with st.form("admin_reset_form"):
-                    target_user = st.selectbox("Select user", options=list(st.session_state.users.keys()))
-                    new_password = st.text_input("New Password", type="password")
-                    confirm_new = st.text_input("Confirm New Password", type="password")
-                    if st.form_submit_button("Reset Password", use_container_width=True):
-                        if not new_password:
-                            st.error("Please enter a new password")
-                        elif new_password != confirm_new:
-                            st.error("Passwords do not match")
-                        elif not is_strong_password(new_password):
+                    if new_pw:
+                        if new_pw != confirm_pw:
+                            st.error("New passwords do not match")
+                        elif not is_strong_password(new_pw):
                             st.error("Password must contain letters and numbers (min 6 characters)")
                         else:
-                            st.session_state.users[target_user] = new_password
-                            if target_user in st.session_state.pending_resets:
-                                st.session_state.pending_resets.remove(target_user)
-                            st.success(f"Password for **{target_user}** has been reset!")
-
-                st.markdown("---")
-                st.markdown("##### Remove User")
-                with st.form("delete_user_form"):
-                    users_to_delete = [u for u in st.session_state.users.keys() if u != "Administrator"]
-                    if not users_to_delete:
-                        st.info("No other users to delete.")
-                    else:
-                        user_to_delete = st.selectbox("Select user to remove", options=users_to_delete)
-                        if st.form_submit_button("Delete User", use_container_width=True):
-                            del st.session_state.users[user_to_delete]
-                            if user_to_delete in st.session_state.pending_resets:
-                                st.session_state.pending_resets.remove(user_to_delete)
-                            st.success(f"User **{user_to_delete}** has been removed.")
+                            st.session_state.users[user] = new_pw
+                            st.success("Password updated successfully!")
+                    if new_username and new_username != user:
+                        if new_username in st.session_state.users:
+                            st.error("That username is already taken")
+                        else:
+                            st.session_state.users[new_username] = st.session_state.users.pop(user)
+                            st.session_state.username = new_username
+                            st.success(f"Username changed to **{new_username}**")
                             st.rerun()
+
+    with tab2:
+        st.markdown("#### Registered Users")
+        for user in list(st.session_state.users.keys()):
+            safe = html.escape(str(user))
+            if user == st.session_state.username:
+                st.markdown(
+                    f'<div style="padding:10px 15px; background:rgba(20,184,166,0.18); border:1px solid rgba(94,234,212,0.5); '
+                    f'border-radius:10px; margin-bottom:8px;"><span class="user-badge">YOU</span> &nbsp; <b>{safe}</b></div>',
+                    unsafe_allow_html=True,
+                )
+            else:
+                st.markdown(
+                    f'<div style="padding:10px 15px; background:rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.12); '
+                    f'border-radius:10px; margin-bottom:8px;"><b>{safe}</b></div>',
+                    unsafe_allow_html=True,
+                )
+
+    with tab3:
+        if st.session_state.username != "Administrator":
+            st.warning("Only the Administrator can access this panel.")
+        else:
+            st.markdown("#### Admin Panel")
+
+            st.markdown("##### Pending Password Reset Requests")
+            if not st.session_state.pending_resets:
+                st.info("No pending reset requests.")
+            else:
+                for user in st.session_state.pending_resets[:]:
+                    col_a, col_b = st.columns([3, 1])
+                    with col_a:
+                        st.write(f"**{user}** requested a password reset")
+                    with col_b:
+                        if st.button("Clear", key=f"clear_{user}"):
+                            st.session_state.pending_resets.remove(user)
+                            st.rerun()
+
+            st.markdown("---")
+            st.markdown("##### Reset Any User Password")
+            with st.form("admin_reset_form"):
+                target_user = st.selectbox("Select user", options=list(st.session_state.users.keys()))
+                new_password = st.text_input("New Password", type="password")
+                confirm_new = st.text_input("Confirm New Password", type="password")
+                if st.form_submit_button("Reset Password", use_container_width=True):
+                    if not new_password:
+                        st.error("Please enter a new password")
+                    elif new_password != confirm_new:
+                        st.error("Passwords do not match")
+                    elif not is_strong_password(new_password):
+                        st.error("Password must contain letters and numbers (min 6 characters)")
+                    else:
+                        st.session_state.users[target_user] = new_password
+                        if target_user in st.session_state.pending_resets:
+                            st.session_state.pending_resets.remove(target_user)
+                        st.success(f"Password for **{target_user}** has been reset!")
+
+            st.markdown("---")
+            st.markdown("##### Remove User")
+            with st.form("delete_user_form"):
+                users_to_delete = [u for u in st.session_state.users.keys() if u != "Administrator"]
+                if not users_to_delete:
+                    st.info("No other users to delete.")
+                else:
+                    user_to_delete = st.selectbox("Select user to remove", options=users_to_delete)
+                    if st.form_submit_button("Delete User", use_container_width=True):
+                        del st.session_state.users[user_to_delete]
+                        if user_to_delete in st.session_state.pending_resets:
+                            st.session_state.pending_resets.remove(user_to_delete)
+                        st.success(f"User **{user_to_delete}** has been removed.")
+                        st.rerun()
+
 
 # -------------------------------------------------
 # Data Loader (excludes "Total" properly)
@@ -662,17 +742,57 @@ def to_excel_bytes(sheet_dict):
                 frame.to_excel(writer, sheet_name=name[:31], index=False)
     return output.getvalue()
 
-def module_header(title, caption, back_key):
-    col1, col2 = st.columns([5, 1])
-    with col1:
-        st.markdown(f"## {title}")
-        if caption:
-            st.caption(caption)
-    with col2:
-        if st.button("← Back", use_container_width=True, key=back_key):
-            st.session_state.module = None
-            st.rerun()
-    st.markdown("---")
+@st.cache_data(show_spinner=False)
+def _sheet_names(file_bytes):
+    try:
+        return pd.ExcelFile(BytesIO(file_bytes)).sheet_names
+    except Exception:
+        return []
+
+
+@st.cache_data(show_spinner="Reading workbook…")
+def cached_load(file_bytes):
+    """Parse the Sales + Stocks workbook once and reuse it across reruns / modules."""
+    return load_and_prepare(BytesIO(file_bytes))
+
+
+def require_workbook(hint=None):
+    """Return the shared workbook, or show a friendly empty state and return None."""
+    wb = get_workbook()
+    if wb is not None:
+        return wb
+    extra = f'<div class="hint">{hint}</div>' if hint else ""
+    st.markdown(
+        '<div class="sf-empty"><div class="big">📁</div>'
+        "<h3>Upload your workbook to get started</h3>"
+        "<p>Use the <b>Workbook</b> box in the sidebar (open it with the » arrow at the top-left on small screens). "
+        "It is loaded once and used by every module.</p>"
+        f"{extra}</div>",
+        unsafe_allow_html=True,
+    )
+    return None
+
+
+def shared_workbook_with_sheet(keyword):
+    """Shared workbook, but only if it has a sheet whose name contains `keyword`."""
+    wb = get_workbook()
+    if wb is None:
+        return None
+    if any(keyword in str(s).lower() for s in _sheet_names(wb.getvalue())):
+        return wb
+    return None
+
+
+def module_header(title, caption, back_key=None):
+    wb = get_workbook()
+    pill = f"📁 {html.escape(wb.name)}" if wb is not None else "📁 No workbook loaded"
+    cap = f'<div class="sf-banner-cap">{caption}</div>' if caption else ""
+    st.markdown(
+        f'<div class="sf-banner"><div><div class="sf-banner-title">{title}</div>{cap}</div>'
+        f'<div class="sf-pill">{pill}</div></div>',
+        unsafe_allow_html=True,
+    )
+
 
 # -------------------------------------------------
 # MODULE 1: Transfer Hub
@@ -680,13 +800,10 @@ def module_header(title, caption, back_key):
 def transfer_hub():
     module_header("🚚📦 Transfer Hub", "Inter-branch transfer recommendations", "transfer_back")
 
-    uploaded = st.file_uploader("Upload Excel file (Sales + Stocks sheets)", type=["xlsx", "xls"], key="transfer_upload")
-
+    uploaded = require_workbook()
     if uploaded is None:
-        st.info("Upload your Sales + Stocks Excel file.")
         return
-
-    df, error = load_and_prepare(uploaded)
+    df, error = cached_load(uploaded.getvalue())
     if error:
         st.error(error)
         return
@@ -778,13 +895,10 @@ def transfer_hub():
 def stock_health():
     module_header("❤️ Stock Health Analyzer", None, "health_back")
 
-    uploaded = st.file_uploader("Upload Excel file (Sales + Stocks sheets)", type=["xlsx", "xls"], key="health_upload")
-
+    uploaded = require_workbook()
     if uploaded is None:
-        st.info("Upload your Sales + Stocks Excel file.")
         return
-
-    df, error = load_and_prepare(uploaded)
+    df, error = cached_load(uploaded.getvalue())
     if error:
         st.error(error)
         return
@@ -834,13 +948,10 @@ def stock_health():
 def smart_lpo():
     module_header("📄📋 Smart LPO Generator", "3 Sheets: LPO | Goods issue | Space Consuming", "lpo_back")
 
-    uploaded = st.file_uploader("Upload Excel file (Sales + Stocks sheets)", type=["xlsx", "xls"], key="lpo_upload")
-
+    uploaded = require_workbook()
     if uploaded is None:
-        st.info("Upload your Sales + Stocks Excel file.")
         return
-
-    df, error = load_and_prepare(uploaded)
+    df, error = cached_load(uploaded.getvalue())
     if error:
         st.error(error)
         return
@@ -1196,16 +1307,11 @@ from demand_engine import (
 def data_analysis():
     module_header("📊🔍 Data Analysis & Insights", "Visual inventory intelligence across all branches", "analysis_back")
 
-    uploaded = st.file_uploader(
-        "Upload Excel file (Sales + Stocks sheets) - any number of months of sales",
-        type=["xlsx", "xls"],
-        key="analysis_upload",
+    uploaded = require_workbook(
+        "Sales can cover any number of months (3, 6, 12...): one column per month, oldest on the left. "
+        "No monthly-average column is needed - it is calculated for you."
     )
     if uploaded is None:
-        st.info(
-            "Upload your Sales + Stocks Excel file. Sales can cover any number of months (3, 6, 12...): one column "
-            "per month, oldest on the left. No monthly-average column is needed - it is calculated for you."
-        )
         return
 
     with st.expander("⚙️ Month columns detected / columns to ignore", expanded=False):
@@ -2049,11 +2155,10 @@ def aged_stock_transfer():
         "Redeploys aged stock from slow branches to branches with strong, consistent sell-out — regardless of item group",
         "aged_back"
     )
-    uploaded = st.file_uploader("Upload Excel file (Sales + Stocks sheets)", type=["xlsx", "xls"], key="aged_upload")
+    uploaded = require_workbook()
     if uploaded is None:
-        st.info("Upload your Sales + Stocks Excel file.")
         return
-    df, error = load_and_prepare(uploaded)
+    df, error = cached_load(uploaded.getvalue())
     if error:
         st.error(error)
         return
@@ -2267,11 +2372,17 @@ def per_branch_transfer():
         "branch_transfer_back"
     )
 
-    uploaded = st.file_uploader(
-        "Upload one Excel workbook with 3 sheets: Donor, Stocks, and Sales",
-        type=["xlsx", "xls"],
-        key="branch_transfer_upload"
-    )
+    uploaded = shared_workbook_with_sheet("donor")
+    if uploaded is not None:
+        st.success("Using the workbook from the sidebar (Donor sheet found).")
+    else:
+        if get_workbook() is not None:
+            st.info("The sidebar workbook has no Donor sheet. Upload the 3-sheet workbook (Donor, Stocks, Sales) here.")
+        uploaded = st.file_uploader(
+            "Upload one Excel workbook with 3 sheets: Donor, Stocks, and Sales",
+            type=["xlsx", "xls"],
+            key="branch_transfer_upload"
+        )
     if uploaded is None:
         st.info(
             "Expected data: a Donor sheet with donor branch + quantities, a Stocks sheet showing "
@@ -2516,20 +2627,19 @@ def per_branch_transfer():
 # -------------------------------------------------
 # Router
 # -------------------------------------------------
+PAGES = {
+    "home": home_page,
+    "transfer": transfer_hub,
+    "health": stock_health,
+    "lpo": smart_lpo,
+    "analysis": data_analysis,
+    "aged": aged_stock_transfer,
+    "branch_transfer": per_branch_transfer,
+    "account": account_page,
+}
+
 if not st.session_state.authenticated:
     login_page()
 else:
-    if st.session_state.module is None:
-        home_page()
-    elif st.session_state.module == "transfer":
-        transfer_hub()
-    elif st.session_state.module == "health":
-        stock_health()
-    elif st.session_state.module == "lpo":
-        smart_lpo()
-    elif st.session_state.module == "analysis":
-        data_analysis()
-    elif st.session_state.module == "aged":
-        aged_stock_transfer()
-    elif st.session_state.module == "branch_transfer":
-        per_branch_transfer()
+    render_sidebar()
+    PAGES.get(st.session_state.nav, home_page)()
