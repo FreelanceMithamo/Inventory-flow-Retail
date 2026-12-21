@@ -8,7 +8,532 @@ import re
 import html
 import json
 import hashlib
-import sme_engine as se
+import types
+# ---- small-business engine, embedded so this app needs only app.py (+ demand_engine.py) ----
+_SME_ENGINE_SOURCE = r'''"""
+sme_engine.py  -  StockFlow engine for small businesses.
+
+Pure pandas (no Streamlit). Handles:
+  * business profiles (chemist, wine & spirits, mini-mart, electronics, multi-branch)
+  * reading messy Excel / CSV files and auto-detecting the header row
+  * guessing which column is Product / Stock / Sold / Cost ... (user can override)
+  * building ONE standard dataset from stock + sales in almost any layout
+  * stock-health classification, reorder plan and expiry report
+"""
+import re
+import math
+import difflib
+from io import BytesIO
+from datetime import datetime
+
+import numpy as np
+import pandas as pd
+
+DAYS_PER_MONTH = 30.44
+CURRENCY_DEFAULT = "KES"
+
+# -------------------------------------------------------------------
+# Business profiles  (defaults only - the user can change every number)
+# -------------------------------------------------------------------
+BUSINESS_PROFILES = {
+    "chemist": {
+        "label": "Chemist / Pharmacy",
+        "icon": "💊",
+        "blurb": "Expiry-aware reordering. Fast movers are protected, near-expiry stock is flagged early.",
+        "expiry": True,
+        "settings": dict(lead_days=3, safety_days=4, review_days=14,
+                         slow_months=2.0, overstock_months=4.0, expiry_alert_days=90),
+        "tips": ["Map the Expiry column to get the Expiry Watch report.",
+                 "Short lead time and safety days: medicines should rarely be out of stock."],
+    },
+    "wine": {
+        "label": "Wine & Spirits",
+        "icon": "🍷",
+        "blurb": "Fast weekly reorders for quick sellers, and a clear view of bottles that are not moving.",
+        "expiry": False,
+        "settings": dict(lead_days=2, safety_days=3, review_days=7,
+                         slow_months=1.5, overstock_months=3.0, expiry_alert_days=180),
+        "tips": ["Weekly order cycle: most stock turns over quickly.",
+                 "Check reorder quantities before festive seasons - sales spike."],
+    },
+    "minimart": {
+        "label": "Mini-mart / Supermarket",
+        "icon": "🛒",
+        "blurb": "Thousands of small items. Daily-use goods are reordered often, slow lines are exposed.",
+        "expiry": True,
+        "settings": dict(lead_days=2, safety_days=2, review_days=7,
+                         slow_months=1.0, overstock_months=2.0, expiry_alert_days=30),
+        "tips": ["Map Expiry if you stock perishables.",
+                 "Use the Category column to see which departments tie up your cash."],
+    },
+    "electronics": {
+        "label": "Electronics Shop",
+        "icon": "📱",
+        "blurb": "Higher-value, slower items. Longer cover is normal; dead stock is the big cash risk.",
+        "expiry": False,
+        "settings": dict(lead_days=7, safety_days=7, review_days=30,
+                         slow_months=4.0, overstock_months=8.0, expiry_alert_days=0),
+        "tips": ["Map Cost to see how much money is stuck in slow items.",
+                 "Longer cover thresholds because each item sells more slowly."],
+    },
+    "multibranch": {
+        "label": "Multi-branch Retail (Advanced)",
+        "icon": "🏬",
+        "blurb": "The full multi-branch toolkit: transfers, smart LPO, aged stock and brand analysis.",
+        "expiry": False,
+        "settings": dict(lead_days=14, safety_days=7, review_days=30,
+                         slow_months=2.5, overstock_months=4.0, expiry_alert_days=0),
+        "tips": ["Uses the original Sales + Stocks workbook format."],
+    },
+}
+
+SME_TYPES = [k for k in BUSINESS_PROFILES if k != "multibranch"]
+
+# -------------------------------------------------------------------
+# Reading files
+# -------------------------------------------------------------------
+def list_sheets(file_bytes, filename):
+    if str(filename).lower().endswith(".csv"):
+        return ["(CSV file)"]
+    try:
+        return pd.ExcelFile(BytesIO(file_bytes)).sheet_names
+    except Exception:
+        return []
+
+
+def _read_csv_rows(file_bytes):
+    import csv
+    text = None
+    for enc in ("utf-8-sig", "latin-1"):
+        try:
+            text = file_bytes.decode(enc)
+            break
+        except Exception:
+            continue
+    if text is None:
+        raise ValueError("Could not read the CSV file (unknown text encoding).")
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        raise ValueError("The CSV file is empty.")
+    best_delim, best_score = ",", -1
+    for delim in [",", ";", "\t", "|"]:
+        counts = [ln.count(delim) for ln in lines[:60] if ln.count(delim) > 0]
+        if not counts:
+            continue
+        mode = max(set(counts), key=counts.count)
+        score = mode * counts.count(mode)
+        if score > best_score:
+            best_delim, best_score = delim, score
+    rows = list(csv.reader(lines, delimiter=best_delim))
+    width = max(len(r) for r in rows)
+    rows = [r + [None] * (width - len(r)) for r in rows]
+    df = pd.DataFrame(rows, dtype=object)
+    return df.replace({"": np.nan})
+
+
+def _read_raw(file_bytes, filename, sheet):
+    if str(filename).lower().endswith(".csv"):
+        return _read_csv_rows(file_bytes)
+    return pd.read_excel(BytesIO(file_bytes), sheet_name=sheet, header=None, dtype=object)
+
+
+def _number_like(text):
+    return bool(re.fullmatch(r"[\d\s,.\-()%/:]+", str(text)))
+
+
+def _is_date(v):
+    return isinstance(v, (pd.Timestamp, datetime))
+
+
+def detect_header_row(raw, max_scan=25):
+    """Index (0-based) of the row that looks most like a header."""
+    scores = []
+    n = min(max_scan, len(raw))
+    for i in range(n):
+        vals = [v for v in raw.iloc[i].tolist() if pd.notna(v) and str(v).strip() != ""]
+        text_cells = sum(1 for v in vals if (isinstance(v, str) and not _number_like(v)) or _is_date(v))
+        score = float(text_cells)
+        if i + 1 < len(raw) and raw.iloc[i + 1].notna().sum() >= max(2, len(vals) // 2):
+            score += 0.5
+        scores.append(score)
+    if not scores:
+        return 0
+    best = max(scores)
+    for i, sc in enumerate(scores):
+        if sc >= max(best * 0.8, 2):
+            return i
+    return int(np.argmax(scores))
+
+
+def _header_name(v, j):
+    if pd.isna(v) or str(v).strip() == "":
+        return f"Column {j + 1}"
+    if _is_date(v):
+        return pd.Timestamp(v).strftime("%b %Y")
+    return re.sub(r"\s+", " ", str(v)).strip()
+
+
+def load_table(file_bytes, filename, sheet=None, header_row=0):
+    """Read a sheet/CSV into a DataFrame. header_row: 0 = auto, n = nth non-empty row (1-based)."""
+    raw = _read_raw(file_bytes, filename, sheet)
+    raw = raw.dropna(how="all").dropna(axis=1, how="all").reset_index(drop=True)
+    if raw.empty:
+        raise ValueError("The selected sheet is empty.")
+    hr = detect_header_row(raw) if not header_row else max(0, min(int(header_row) - 1, len(raw) - 1))
+    names, seen = [], {}
+    for j, v in enumerate(raw.iloc[hr].tolist()):
+        nm = _header_name(v, j)
+        if nm in seen:
+            seen[nm] += 1
+            nm = f"{nm}.{seen[nm]}"
+        else:
+            seen[nm] = 0
+        names.append(nm)
+    body = raw.iloc[hr + 1:].reset_index(drop=True)
+    body.columns = names
+    body = body.dropna(how="all")
+    return body.reset_index(drop=True)
+
+
+# -------------------------------------------------------------------
+# Guessing the columns
+# -------------------------------------------------------------------
+FIELD_KEYWORDS = {
+    "product":  ["product", "item description", "description", "item name", "item", "name", "particulars",
+                 "goods", "article", "drug", "medicine", "model"],
+    "sku":      ["sku", "barcode", "item code", "product code", "code", "part no", "serial"],
+    "category": ["category", "department", "item group", "group", "class", "type"],
+    "branch":   ["branch", "outlet", "store", "shop", "location", "showroom", "warehouse"],
+    "stock":    ["qty on hand", "on hand", "stock", "closing", "balance", "available", "inventory",
+                 "soh", "remaining", "quantity", "qty"],
+    "sold":     ["qty sold", "units sold", "quantity sold", "sales qty", "sold", "sales", "total sales"],
+    "sold_any": ["qty sold", "units sold", "quantity sold", "sales qty", "sold", "quantity", "qty", "units", "sales"],
+    "date":     ["sale date", "invoice date", "date", "day"],
+    "cost":     ["unit cost", "buying price", "buy price", "purchase price", "cost price", "cost"],
+    "price":    ["selling price", "sell price", "retail", "unit price", "price", "rate"],
+    "expiry":   ["expiry", "expire", "exp date", "best before", "exp"],
+    "supplier": ["supplier", "vendor", "distributor"],
+}
+FIELD_EXCLUDE = {
+    "product": ["code", "price", "cost", "qty", "quantity", "date", "category", "group"],
+    "stock":   ["sold", "sale", "price", "cost", "value", "avg", "average", "min", "max", "reorder"],
+    "sold":    ["stock", "price", "cost", "value", "avg", "average", "date"],
+    "sold_any": ["stock", "price", "cost", "value", "avg", "average", "date", "hand", "balance"],
+    "price":   ["cost", "buy", "purchase", "total", "value"],
+    "cost":    ["sell", "retail", "total", "value"],
+    "sku":     ["price", "cost"],
+    "category": ["price", "cost"],
+}
+
+
+def _norm_header(h):
+    return re.sub(r"[^a-z0-9 ]+", " ", str(h).lower()).strip()
+
+
+def _score(header, field):
+    h = _norm_header(header)
+    for bad in FIELD_EXCLUDE.get(field, []):
+        if bad in h:
+            return 0
+    best = 0
+    for rank, kw in enumerate(FIELD_KEYWORDS[field]):
+        weight = len(FIELD_KEYWORDS[field]) - rank
+        if h == kw:
+            best = max(best, 100 + weight)
+        elif h.startswith(kw) or h.endswith(kw):
+            best = max(best, 60 + weight)
+        elif kw in h:
+            best = max(best, 30 + weight)
+    return best
+
+
+def guess_columns(columns, fields):
+    """Greedy best-match: returns {field: column or None}."""
+    pairs = []
+    for f in fields:
+        for c in columns:
+            sc = _score(c, f)
+            if sc > 0:
+                pairs.append((sc, f, c))
+    pairs.sort(key=lambda t: -t[0])
+    out, used_f, used_c = {f: None for f in fields}, set(), set()
+    for sc, f, c in pairs:
+        if f in used_f or c in used_c:
+            continue
+        out[f] = c
+        used_f.add(f)
+        used_c.add(c)
+    return out
+
+
+_MONTH_RE = re.compile(
+    r"^(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*[\s\-_/']*\d{0,4}(\.\d+)?$", re.I)
+_ISO_MONTH_RE = re.compile(r"^\d{4}[-/]\d{1,2}")
+_WEEK_RE = re.compile(r"^(wk|week|w|m|month)\s?\d{1,2}$", re.I)
+
+
+def guess_month_columns(columns, exclude=()):
+    out = []
+    for c in columns:
+        if c in exclude:
+            continue
+        s = str(c).strip()
+        if _MONTH_RE.match(s) or _ISO_MONTH_RE.match(s) or _WEEK_RE.match(s):
+            out.append(c)
+    return out
+
+
+# -------------------------------------------------------------------
+# Cleaning helpers
+# -------------------------------------------------------------------
+def to_num(s):
+    if pd.api.types.is_numeric_dtype(s):
+        return pd.to_numeric(s, errors="coerce").fillna(0.0)
+    t = s.astype(str).str.strip()
+    neg = t.str.match(r"^\(.*\)$")
+    t = t.str.replace(r"[^0-9.\-]", "", regex=True).replace({"": np.nan, "-": np.nan, ".": np.nan})
+    out = pd.to_numeric(t, errors="coerce").fillna(0.0)
+    out[neg] = -out[neg].abs()
+    return out
+
+
+def _clean_text(s):
+    return s.fillna("").astype(str).str.replace(r"\s+", " ", regex=True).str.strip().replace({"nan": "", "None": ""})
+
+
+_JUNK = re.compile(r"^((grand|sub)\s*)?totals?$", re.I)
+
+
+def _first_nonblank(s):
+    for v in s:
+        if isinstance(v, str) and v.strip():
+            return v
+    return ""
+
+
+def _mean_nonzero(s):
+    s = pd.to_numeric(s, errors="coerce")
+    pos = s[s > 0]
+    return float(pos.mean()) if len(pos) else 0.0
+
+
+# -------------------------------------------------------------------
+# Building the standard dataset
+# -------------------------------------------------------------------
+def validate_mapping(mapping):
+    errs = []
+    ms, msa = mapping.get("stock", {}), mapping.get("sales", {})
+    shape = mapping.get("sales_shape", "total")
+    if not ms.get("product"):
+        errs.append("Choose the Product column in the stock table.")
+    if not ms.get("stock"):
+        errs.append("Choose the Stock on hand column.")
+    if mapping.get("layout") == "two_sheets" and not msa.get("product"):
+        errs.append("Choose the Product column in the sales table.")
+    if shape == "total" and not msa.get("sold"):
+        errs.append("Choose the Quantity sold column.")
+    if shape == "monthly" and not msa.get("month_cols"):
+        errs.append("Choose at least one month column.")
+    if shape == "transactions":
+        if not msa.get("sold"):
+            errs.append("Choose the Quantity column for the sales rows.")
+        if not msa.get("date"):
+            errs.append("Choose the Date column for the sales rows.")
+    return errs
+
+
+def _prep_rows(df, m):
+    prod = _clean_text(df[m["product"]])
+    keep = (prod != "") & ~prod.str.match(_JUNK)
+    d = pd.DataFrame({"Product": prod[keep]})
+    d["Key"] = d["Product"].str.upper()
+    d["_idx"] = d.index
+    d["Branch"] = _clean_text(df.loc[keep, m["branch"]]) if m.get("branch") else "All"
+    d.loc[d["Branch"] == "", "Branch"] = "All"
+    return d, keep
+
+
+def build_dataset(stock_df, sales_df, mapping, fuzzy=True):
+    """Returns (standard_df, report_dict). Raises ValueError with a friendly message."""
+    errs = validate_mapping(mapping)
+    if errs:
+        raise ValueError(" ".join(errs))
+    ms = mapping["stock"]
+    msa = dict(mapping.get("sales", {}))
+    shape = mapping.get("sales_shape", "total")
+    one_sheet = mapping.get("layout") == "one_sheet"
+    if one_sheet:
+        sales_df = stock_df
+        msa["product"] = ms["product"]
+        msa["branch"] = ms.get("branch")
+
+    # ---------- stock side ----------
+    st, keep = _prep_rows(stock_df, ms)
+    st["Stock"] = to_num(stock_df.loc[keep, ms["stock"]]).clip(lower=0).values
+    st["Category"] = _clean_text(stock_df.loc[keep, ms["category"]]).values if ms.get("category") else ""
+    st["SKU"] = _clean_text(stock_df.loc[keep, ms["sku"]]).values if ms.get("sku") else ""
+    st["Supplier"] = _clean_text(stock_df.loc[keep, ms["supplier"]]).values if ms.get("supplier") else ""
+    st["Cost"] = to_num(stock_df.loc[keep, ms["cost"]]).values if ms.get("cost") else 0.0
+    st["Price"] = to_num(stock_df.loc[keep, ms["price"]]).values if ms.get("price") else 0.0
+    st["Expiry"] = (pd.to_datetime(stock_df.loc[keep, ms["expiry"]], errors="coerce", dayfirst=True).values
+                    if ms.get("expiry") else pd.NaT)
+
+    # ---------- sales side ----------
+    sa, keep_s = _prep_rows(sales_df, msa)
+    if shape == "total":
+        sa["Sold"] = to_num(sales_df.loc[keep_s, msa["sold"]]).values
+        months = max(float(mapping.get("months") or 1), 0.1)
+    elif shape == "monthly":
+        cols = [c for c in msa["month_cols"] if c in sales_df.columns]
+        if not cols:
+            raise ValueError("None of the selected month columns exist in the sales table.")
+        total = sum(to_num(sales_df.loc[keep_s, c]) for c in cols)
+        sa["Sold"] = total.values
+        months = float(len(cols))
+    else:  # transactions
+        sa["Sold"] = to_num(sales_df.loc[keep_s, msa["sold"]]).values
+        dates = pd.to_datetime(sales_df.loc[keep_s, msa["date"]], errors="coerce", dayfirst=True)
+        if dates.notna().sum() == 0:
+            raise ValueError("The Date column could not be read as dates. Pick the correct Date column.")
+        span_days = (dates.max() - dates.min()).days + 1
+        months = max(span_days / DAYS_PER_MONTH, 0.25)
+
+    # ---------- branch handling ----------
+    both_branch = bool(ms.get("branch")) and bool(msa.get("branch"))
+    branch_note = ""
+    if not both_branch:
+        if bool(ms.get("branch")) != bool(msa.get("branch")):
+            branch_note = "Only one table has a Branch column, so branches were combined into one total."
+        st["Branch"] = "All"
+        sa["Branch"] = "All"
+
+    stock_g = st.groupby(["Key", "Branch"], as_index=False).agg(
+        Product=("Product", "first"), Category=("Category", _first_nonblank), SKU=("SKU", _first_nonblank),
+        Supplier=("Supplier", _first_nonblank), Stock=("Stock", "sum"),
+        Cost=("Cost", _mean_nonzero), Price=("Price", _mean_nonzero), Expiry=("Expiry", "min"))
+    sales_g = sa.groupby(["Key", "Branch"], as_index=False).agg(Product=("Product", "first"), Sold=("Sold", "sum"))
+    sales_g["Sold"] = sales_g["Sold"].clip(lower=0)
+
+    # ---------- name matching ----------
+    stock_keys = set(stock_g["Key"])
+    unmatched = sorted(set(sales_g["Key"]) - stock_keys)
+    fuzzy_done = 0
+    if fuzzy and not one_sheet and 0 < len(unmatched) <= 300 and stock_keys:
+        pool = list(stock_keys)
+        remap = {}
+        for k in unmatched:
+            hit = difflib.get_close_matches(k, pool, n=1, cutoff=0.9)
+            if hit:
+                remap[k] = hit[0]
+        if remap:
+            fuzzy_done = len(remap)
+            sales_g["Key"] = sales_g["Key"].replace(remap)
+            sales_g = sales_g.groupby(["Key", "Branch"], as_index=False).agg(
+                Product=("Product", "first"), Sold=("Sold", "sum"))
+    still_unmatched = sorted(set(sales_g["Key"]) - stock_keys)
+
+    full = stock_g.merge(sales_g, on=["Key", "Branch"], how="outer", suffixes=("", "_s"))
+    full["Product"] = full["Product"].fillna(full["Product_s"])
+    for c in ["Stock", "Sold", "Cost", "Price"]:
+        full[c] = pd.to_numeric(full[c], errors="coerce").fillna(0.0)
+    for c in ["Category", "SKU", "Supplier"]:
+        full[c] = full[c].fillna("")
+    full["Months"] = round(months, 2)
+    full["Monthly_Avg"] = (full["Sold"] / months).round(3)
+    full["Stock_Value"] = (full["Stock"] * full["Cost"]).round(2)
+    full["Retail_Value"] = (full["Stock"] * full["Price"]).round(2)
+
+    out = full[["Product", "Category", "Branch", "SKU", "Supplier", "Stock", "Sold", "Months",
+                "Monthly_Avg", "Cost", "Price", "Stock_Value", "Retail_Value", "Expiry"]].copy()
+    out = out.sort_values("Product").reset_index(drop=True)
+
+    report = {
+        "rows": int(len(out)),
+        "stock_products": int(stock_g["Key"].nunique()),
+        "sales_products": int(sales_g["Key"].nunique()),
+        "months": round(months, 2),
+        "fuzzy_matched": fuzzy_done,
+        "sales_not_in_stock": still_unmatched[:10],
+        "sales_not_in_stock_count": len(still_unmatched),
+        "branch_note": branch_note,
+        "has_cost": bool(ms.get("cost")),
+        "has_expiry": bool(ms.get("expiry")),
+        "has_category": bool(ms.get("category")),
+        "has_supplier": bool(ms.get("supplier")),
+        "branches": int(out["Branch"].nunique()),
+    }
+    return out, report
+
+
+# -------------------------------------------------------------------
+# Stock rules
+# -------------------------------------------------------------------
+def classify(df, s):
+    d = df.copy()
+    d["Daily_Avg"] = d["Monthly_Avg"] / DAYS_PER_MONTH
+    with np.errstate(divide="ignore", invalid="ignore"):
+        cover = np.where(d["Daily_Avg"] > 0, d["Stock"] / d["Daily_Avg"], np.inf)
+    reorder_point = s["lead_days"] + s["safety_days"]
+    conds = [
+        (d["Stock"] <= 0) & (d["Sold"] <= 0),
+        (d["Stock"] <= 0) & (d["Sold"] > 0),
+        (d["Stock"] > 0) & (d["Sold"] <= 0),
+        cover <= reorder_point,
+        cover / DAYS_PER_MONTH > s["overstock_months"],
+        cover / DAYS_PER_MONTH > s["slow_months"],
+    ]
+    d["Status"] = np.select(conds, ["Inactive", "Stockout", "Dead stock", "Low stock", "Overstock", "Slow-moving"],
+                            default="Healthy")
+    d["Cover_Days"] = np.where(np.isinf(cover), 9999.0, np.round(cover, 1))
+    keep_units = np.ceil(d["Daily_Avg"] * s["overstock_months"] * DAYS_PER_MONTH)
+    d["Excess_Units"] = np.where(d["Status"] == "Overstock", (d["Stock"] - keep_units).clip(lower=0), 0)
+    d["Excess_Value"] = (d["Excess_Units"] * d["Cost"]).round(2)
+    return d
+
+
+def reorder_plan(d, s):
+    r = d[(d["Daily_Avg"] > 0) & d["Status"].isin(["Stockout", "Low stock"])].copy()
+    target_days = s["lead_days"] + s["safety_days"] + s["review_days"]
+    r["Target_Stock"] = np.ceil(r["Daily_Avg"] * target_days)
+    r["Order_Qty"] = (r["Target_Stock"] - r["Stock"]).clip(lower=0).astype(int)
+    r = r[r["Order_Qty"] > 0].copy()
+    r["Priority"] = np.select([r["Stock"] <= 0, r["Cover_Days"] <= s["lead_days"]],
+                              ["1 - Critical", "2 - High"], default="3 - Medium")
+    r["Order_Value"] = (r["Order_Qty"] * r["Cost"]).round(2)
+    return r.sort_values(["Priority", "Monthly_Avg"], ascending=[True, False]).reset_index(drop=True)
+
+
+def expiry_report(d, alert_days=90, today=None):
+    today = pd.Timestamp(today) if today is not None else pd.Timestamp.today().normalize()
+    e = d[d["Expiry"].notna() & (d["Stock"] > 0)].copy()
+    if e.empty:
+        return e
+    e["Days_To_Expiry"] = (e["Expiry"] - today).dt.days
+    e["Bucket"] = pd.cut(e["Days_To_Expiry"], [-10 ** 7, -1, 30, 60, 90, 180, 10 ** 7],
+                         labels=["Expired", "0-30 days", "31-60 days", "61-90 days", "91-180 days", "180+ days"])
+    e["Bucket"] = e["Bucket"].astype(str)
+    expired = e["Days_To_Expiry"] < 0
+    within = (e["Days_To_Expiry"] <= max(alert_days, 1)) & (e["Cover_Days"] > e["Days_To_Expiry"])
+    e["At_Risk"] = expired | within
+    e["Value_At_Risk"] = np.where(e["At_Risk"], e["Stock_Value"], 0.0)
+    return e.sort_values("Days_To_Expiry").reset_index(drop=True)
+
+
+def reorder_message(plan, currency=CURRENCY_DEFAULT):
+    """Plain-text list that can be pasted into WhatsApp / SMS."""
+    if plan is None or len(plan) == 0:
+        return "Nothing to reorder right now."
+    lines = []
+    groups = plan.groupby(plan["Supplier"].replace("", "General"), sort=True)
+    for sup, g in groups:
+        lines.append(f"*{sup}*")
+        for _, r in g.iterrows():
+            lines.append(f"- {r['Product']}: {int(r['Order_Qty'])}")
+        lines.append("")
+    return "\n".join(lines).strip()
+'''
+se = types.ModuleType("sme_engine")
+exec(compile(_SME_ENGINE_SOURCE, "sme_engine", "exec"), se.__dict__)
 import math
 import warnings
 warnings.filterwarnings("ignore")
