@@ -932,7 +932,7 @@ def home_page_multibranch():
 # -------------------------------------------------
 SME_NAV_ITEMS = [
     ("home", "🏠  Home"),
-    ("upload_map", "📥  Upload & Map Data"),
+    ("upload_map", "📥  Upload & Map (optional)"),
     ("dashboard", "📊  Dashboard"),
     ("reorder", "🛒  Reorder List"),
     ("dead", "🧊  Dead & Slow Stock"),
@@ -943,7 +943,7 @@ NAV_LABELS.update(dict(SME_NAV_ITEMS))
 
 SME_STATE_KEYS = [
     "business_type", "choose_business", "sme_data", "sme_report", "sme_mapping",
-    "sme_saved_mapping", "map_ver", "set_lead_days", "set_safety_days", "set_review_days",
+    "sme_saved_mapping", "map_ver", "sme_built_sig", "sme_auto_error", "sme_file", "set_lead_days", "set_safety_days", "set_review_days",
     "set_slow_months", "set_overstock_months", "set_expiry_alert_days", "set_currency",
 ]
 
@@ -1120,20 +1120,23 @@ def home_page():
     )
     s1, s2, s3 = st.columns(3, gap="medium")
     s1.markdown('<div class="sf-step"><b>1 · Upload</b><br>Add your stock and sales file (Excel or CSV) in the sidebar.</div>', unsafe_allow_html=True)
-    s2.markdown('<div class="sf-step"><b>2 · Match columns</b><br>Confirm which column is Product, Stock, Sold…</div>', unsafe_allow_html=True)
+    s2.markdown('<div class="sf-step"><b>2 · Check (optional)</b><br>Columns are matched automatically. Edit them only if needed.</div>', unsafe_allow_html=True)
     s3.markdown('<div class="sf-step"><b>3 · Act</b><br>Reorder list, dead stock, expiry alerts, all ready to download.</div>', unsafe_allow_html=True)
 
     st.write("")
     report = st.session_state.get("sme_report")
     if report:
-        st.success(f"✅ Data ready: {report['rows']:,} product lines · {report['months']} months of sales. Open any report below.")
+        how = " Columns were matched automatically." if report.get("auto") else ""
+        st.success(f"✅ Data ready: {report['rows']:,} product lines · {report['months']} months of sales.{how} Open any report below.")
     elif get_workbook() is None:
         st.info("📁 No file yet. Use the **file box in the sidebar** (open it with the » arrow at the top-left on small screens).")
     else:
-        st.info("📥 File uploaded. Next step: open **Upload & Map Data** and confirm your columns.")
+        st.warning("We could not match your columns automatically: "
+                   + str(st.session_state.get("sme_auto_error") or "unknown problem")
+                   + " Open **Upload & Map (optional)** to match them yourself.")
 
     cards = [
-        ("upload_map", "transfer", "📥", "Upload & Map Data", "Match your columns once, in any file format"),
+        ("upload_map", "transfer", "📥", "Upload & Map (optional)", "Check or change how your columns are matched"),
         ("dashboard", "analysis", "📊", "Dashboard", "Stock health, best sellers and money tied up"),
         ("reorder", "lpo", "🛒", "Reorder List", "What to order, how many, ready to send to suppliers"),
         ("dead", "aged", "🧊", "Dead & Slow Stock", "Find the cash stuck on your shelves"),
@@ -1191,7 +1194,7 @@ def _load_mapping_cb():
 
 
 def sme_upload_page():
-    module_header("📥 Upload & Map Data", "Tell StockFlow which column is which. It guesses, you confirm.", "")
+    module_header("📥 Upload & Map Data (optional)", "Your file is read automatically. Use this page only to check or change how columns are matched.", "")
     wb = require_workbook(
         "Works with Excel or CSV: POS exports, stock sheets, monthly sales tables, or one-row-per-sale lists.",
         allow_csv=True,
@@ -1353,6 +1356,8 @@ def sme_upload_page():
                 st.session_state.sme_report = report
                 st.session_state.sme_mapping = mapping
                 st.session_state.sme_file = fname
+                st.session_state.sme_built_sig = _file_sig(fbytes, fname)
+                st.session_state.pop("sme_auto_error", None)
             except ValueError as exc:
                 st.error(str(exc))
             except Exception as exc:
@@ -1399,19 +1404,127 @@ def _show_build_result(report):
 
 
 # -------------------------------------------------
+# Automatic column detection (runs as soon as a file is uploaded)
+# -------------------------------------------------
+def _file_sig(fbytes, fname):
+    return f"{fname}|{len(fbytes)}|" + hashlib.md5(fbytes[:8192] + fbytes[-8192:]).hexdigest()[:10]
+
+
+def auto_detect_mapping(fbytes, fname):
+    """Best guess at layout, sales shape and columns. Returns (stock_df, sales_df, mapping, notes)."""
+    is_csv = fname.lower().endswith(".csv")
+    sheets = se.list_sheets(fbytes, fname)
+    if not sheets:
+        raise ValueError("This file could not be read. Please upload an Excel (.xlsx) or CSV file.")
+    stock_sheet = next((x for x in sheets if any(w in x.lower() for w in ["stock", "invent"])), sheets[0])
+    sales_sheet = next((x for x in sheets if "sale" in x.lower() and x != stock_sheet), None)
+    two = (not is_csv) and sales_sheet is not None
+    stock_df = sme_table(fbytes, fname, stock_sheet, 0)
+    sales_df = sme_table(fbytes, fname, sales_sheet, 0) if two else stock_df
+
+    stock_cols, sales_cols = list(stock_df.columns), list(sales_df.columns)
+    months_guess = se.guess_month_columns(sales_cols)
+    g_sales_tbl = se.guess_columns(sales_cols, ["product", "branch", "sold", "sold_any", "date"])
+    if len(months_guess) >= 2:
+        shape = "monthly"
+    elif two and g_sales_tbl.get("date"):
+        shape = "transactions"
+    else:
+        shape = "total"
+
+    fields = ["product", "stock", "category", "branch", "cost", "price", "expiry", "supplier", "sku"]
+    if not two:
+        fields += ["sold", "sold_any"]
+    g_stock = se.guess_columns(stock_cols, fields)
+    stock_map = {f: g_stock.get(f) for f in ["product", "stock", "category", "branch", "cost", "price",
+                                              "expiry", "supplier", "sku"]}
+    notes, sales_map, months = [], {}, 3.0
+    if two:
+        sales_map["product"] = g_sales_tbl.get("product")
+        sales_map["branch"] = g_sales_tbl.get("branch")
+        sold = g_sales_tbl.get("sold") or g_sales_tbl.get("sold_any")
+    else:
+        sold = g_stock.get("sold") or g_stock.get("sold_any")
+    if shape == "monthly":
+        used = {v for v in stock_map.values() if v}
+        sales_map["month_cols"] = [m for m in months_guess if m not in used]
+    else:
+        sales_map["sold"] = sold
+        if shape == "transactions":
+            sales_map["date"] = g_sales_tbl.get("date")
+        else:
+            notes.append("Assumed your sales figures cover 3 months. If that is wrong, set the right number in Upload & Map.")
+    mapping = {"layout": "two_sheets" if two else "one_sheet", "sales_shape": shape, "months": months,
+               "stock": stock_map, "sales": sales_map}
+    return stock_df, sales_df, mapping, notes
+
+
+def sme_auto_build():
+    """Build the reports automatically for a newly uploaded file (user can still edit in Upload & Map)."""
+    wb = get_workbook()
+    if wb is None:
+        return
+    fbytes, fname = wb.getvalue(), wb.name
+    sig = _file_sig(fbytes, fname)
+    if st.session_state.get("sme_built_sig") == sig:
+        return
+    st.session_state.sme_built_sig = sig
+    st.session_state.pop("sme_auto_error", None)
+    try:
+        stock_df, sales_df, mapping, notes = auto_detect_mapping(fbytes, fname)
+        data = report = None
+        saved = st.session_state.get("sme_saved_mapping")
+        if saved and saved.get("layout") == mapping["layout"]:
+            try:
+                data, report = se.build_dataset(stock_df, sales_df, saved, fuzzy=(saved["layout"] == "two_sheets"))
+                mapping, notes = saved, ["Used your saved column matching."]
+            except Exception:
+                data = report = None
+        if data is None:
+            errs = se.validate_mapping(mapping)
+            if errs:
+                raise ValueError(" ".join(errs))
+            data, report = se.build_dataset(stock_df, sales_df, mapping, fuzzy=(mapping["layout"] == "two_sheets"))
+    except Exception as exc:
+        st.session_state.sme_data = None
+        st.session_state.sme_report = None
+        st.session_state.sme_mapping = None
+        st.session_state.sme_auto_error = str(exc) or "The columns could not be detected."
+        return
+    report["auto"] = True
+    report["auto_notes"] = notes
+    st.session_state.sme_data = data
+    st.session_state.sme_report = report
+    st.session_state.sme_mapping = mapping
+    st.session_state.sme_file = fname
+
+
+# -------------------------------------------------
 # Shared helpers for the report pages
 # -------------------------------------------------
 def sme_require_data():
     df = st.session_state.get("sme_data")
     if df is not None:
+        report = st.session_state.get("sme_report") or {}
+        if report.get("auto"):
+            extra = " ".join(report.get("auto_notes", []))
+            st.caption("✨ Columns were matched automatically. Not right? Fix them in **Upload & Map (optional)**. " + extra)
         return df
-    st.markdown(
-        '<div class="sf-empty"><div class="big">📥</div><h3>No data yet</h3>'
-        "<p>Upload your file and confirm the columns first. It only takes a minute.</p></div>",
-        unsafe_allow_html=True,
-    )
+    err = st.session_state.get("sme_auto_error")
+    if err and get_workbook() is not None:
+        st.markdown(
+            '<div class="sf-empty"><div class="big">🧩</div><h3>We need your help matching the columns</h3>'
+            f"<p>We could not match your columns automatically: {html.escape(err)}</p></div>",
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div class="sf-empty"><div class="big">📁</div><h3>No data yet</h3>'
+            "<p>Upload your stock and sales file in the sidebar. Your reports appear automatically.</p></div>",
+            unsafe_allow_html=True,
+        )
     st.write("")
-    st.button("Go to Upload & Map Data →", on_click=goto, args=("upload_map",), key="empty_go_upload")
+    st.button("Open Upload & Map →", on_click=goto, args=("upload_map",), key="empty_go_upload")
     return None
 
 
@@ -3961,4 +4074,6 @@ else:
     if st.session_state.get("business_type") is None or st.session_state.get("choose_business"):
         business_setup_page()
     else:
+        if st.session_state.get("business_type") != "multibranch":
+            sme_auto_build()
         PAGES.get(st.session_state.nav, home_page)()
