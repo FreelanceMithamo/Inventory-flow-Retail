@@ -892,6 +892,9 @@ MODULE_CARDS = [
 
 
 def home_page_multibranch():
+    if st.session_state.pop("mb_notice", False):
+        st.info("✅ We recognised your multi-branch Sales + Stocks workbook and switched to Multi-branch mode, "
+                "so all your original modules work as before.")
     user = html.escape(str(st.session_state.username))
     st.markdown(
         f'<div class="sf-hero"><div class="sf-hero-title">Welcome back, <span>{user}</span></div>'
@@ -943,7 +946,7 @@ NAV_LABELS.update(dict(SME_NAV_ITEMS))
 
 SME_STATE_KEYS = [
     "business_type", "choose_business", "sme_data", "sme_report", "sme_mapping",
-    "sme_saved_mapping", "map_ver", "sme_built_sig", "sme_auto_error", "sme_file", "set_lead_days", "set_safety_days", "set_review_days",
+    "sme_saved_mapping", "map_ver", "sme_built_sig", "sme_auto_error", "sme_file", "mb_checked_sig", "mb_notice", "set_lead_days", "set_safety_days", "set_review_days",
     "set_slow_months", "set_overstock_months", "set_expiry_alert_days", "set_currency",
 ]
 
@@ -987,6 +990,10 @@ def get_sme_settings():
 
 
 def set_business(bt):
+    try:
+        st.query_params["biz"] = bt
+    except Exception:
+        pass
     st.session_state.business_type = bt
     st.session_state.choose_business = False
     st.session_state.nav = "home"
@@ -1133,7 +1140,9 @@ def home_page():
     else:
         st.warning("We could not match your columns automatically: "
                    + str(st.session_state.get("sme_auto_error") or "unknown problem")
-                   + " Open **Upload & Map (optional)** to match them yourself.")
+                   + " Open **Upload & Map (optional)** to match them yourself. "
+                   "If this is a multi-branch workbook (Stocks sheet with one column per branch), choose "
+                   "**Multi-branch Retail** with the Change business type button.")
 
     cards = [
         ("upload_map", "transfer", "📥", "Upload & Map (optional)", "Check or change how your columns are matched"),
@@ -4048,6 +4057,59 @@ def per_branch_transfer():
 
 
 # -------------------------------------------------
+# Recognise the original multi-branch Sales + Stocks workbook
+# -------------------------------------------------
+def looks_like_multibranch(fbytes, fname):
+    """True for the original format: Stocks sheet with one column per branch + Sales sheet with a Branch column."""
+    if fname.lower().endswith(".csv"):
+        return False
+    sheets = se.list_sheets(fbytes, fname)
+    sales_sheet = next((x for x in sheets if "sales" in x.lower()), None)
+    stock_sheet = next((x for x in sheets if "stock" in x.lower()), None)
+    if not sales_sheet or not stock_sheet:
+        return False
+    try:
+        st_cols = [str(c).lower().strip() for c in pd.read_excel(BytesIO(fbytes), sheet_name=stock_sheet, nrows=3).columns]
+        sa_cols = [str(c).lower().strip() for c in pd.read_excel(BytesIO(fbytes), sheet_name=sales_sheet, nrows=3).columns]
+    except Exception:
+        return False
+    has = lambda cols, w: any(w in c for c in cols)
+    id_words = ["brand", "model", "group", "status", "warehouse", "display", "total"]
+    branch_cols = [c for c in st_cols if not any(w in c for w in id_words) and not c.startswith("unnamed")]
+    branch_aliases = ["branch", "banch", "brnch", "brnach", "showroom", "outlet", "store"]
+    stock_ok = has(st_cols, "brand") and has(st_cols, "model") and len(branch_cols) >= 3
+    sales_ok = has(sa_cols, "brand") and has(sa_cols, "model") and any(a in c for c in sa_cols for a in branch_aliases)
+    return stock_ok and sales_ok
+
+
+def maybe_switch_to_multibranch():
+    """If the uploaded file is in the multi-branch format, use the multi-branch modules (once per file)."""
+    wb = get_workbook()
+    if wb is None or st.session_state.get("business_type") == "multibranch":
+        return
+    fbytes, fname = wb.getvalue(), wb.name
+    sig = _file_sig(fbytes, fname)
+    if st.session_state.get("mb_checked_sig") == sig:
+        return
+    st.session_state.mb_checked_sig = sig
+    if looks_like_multibranch(fbytes, fname):
+        set_business("multibranch")
+        st.session_state.mb_notice = True
+
+
+def remember_business_type():
+    """Restore the business type from the page link (?biz=...) after logging in again."""
+    if st.session_state.get("business_type") is not None:
+        return
+    try:
+        bt = st.query_params.get("biz")
+    except Exception:
+        bt = None
+    if bt in se.BUSINESS_PROFILES:
+        set_business(bt)
+
+
+# -------------------------------------------------
 # Router
 # -------------------------------------------------
 PAGES = {
@@ -4069,7 +4131,9 @@ PAGES = {
 if not st.session_state.authenticated:
     login_page()
 else:
+    remember_business_type()
     init_sme_settings()
+    maybe_switch_to_multibranch()
     render_sidebar()
     if st.session_state.get("business_type") is None or st.session_state.get("choose_business"):
         business_setup_page()
