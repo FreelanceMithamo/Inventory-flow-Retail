@@ -6,6 +6,9 @@ from io import BytesIO
 from datetime import datetime
 import re
 import html
+import json
+import hashlib
+import sme_engine as se
 import math
 import warnings
 warnings.filterwarnings("ignore")
@@ -340,11 +343,6 @@ def goto(page):
     st.session_state.nav = page
 
 
-def do_logout():
-    for key in ["authenticated", "username", "nav", "global_upload"]:
-        st.session_state.pop(key, None)
-
-
 def get_workbook():
     """The workbook uploaded once in the sidebar, as a fresh BytesIO (or None)."""
     up = st.session_state.get("global_upload")
@@ -353,49 +351,6 @@ def get_workbook():
     buf = BytesIO(up.getvalue())
     buf.name = up.name
     return buf
-
-
-def render_sidebar():
-    user = html.escape(str(st.session_state.username))
-    with st.sidebar:
-        st.markdown(
-            '<div class="sb-brand">📦 StockFlow</div>'
-            '<div class="sb-sub">Retail Inventory Intelligence</div>'
-            f'<div class="sb-user"><span class="user-badge">SIGNED IN</span>&nbsp; <b>{user}</b></div>',
-            unsafe_allow_html=True,
-        )
-
-        st.markdown('<div class="sb-label">MODULES</div>', unsafe_allow_html=True)
-        st.radio(
-            "Navigation",
-            [k for k, _ in NAV_ITEMS],
-            format_func=lambda k: NAV_LABELS[k],
-            key="nav",
-            label_visibility="collapsed",
-        )
-
-        st.markdown('<div class="sb-label">WORKBOOK (UPLOAD ONCE)</div>', unsafe_allow_html=True)
-        st.file_uploader(
-            "Sales + Stocks workbook",
-            type=["xlsx", "xls"],
-            key="global_upload",
-            label_visibility="collapsed",
-            help="Upload your Excel file once. Every module reads from it - no need to upload again.",
-        )
-        wb = get_workbook()
-        if wb is not None:
-            sheets = _sheet_names(wb.getvalue())
-            sheet_txt = ", ".join(html.escape(str(s)) for s in sheets[:6]) or "no sheets found"
-            st.markdown(
-                f'<div class="sb-chip">✅ <b>{html.escape(wb.name)}</b><br>'
-                f'<small>{len(sheets)} sheet(s): {sheet_txt}</small></div>',
-                unsafe_allow_html=True,
-            )
-        else:
-            st.caption("No workbook loaded yet. Modules will ask for one.")
-
-        st.markdown("---")
-        st.button("Logout", use_container_width=True, on_click=do_logout, key="sb_logout")
 
 
 # -------------------------------------------------
@@ -411,7 +366,7 @@ MODULE_CARDS = [
 ]
 
 
-def home_page():
+def home_page_multibranch():
     user = html.escape(str(st.session_state.username))
     st.markdown(
         f'<div class="sf-hero"><div class="sf-hero-title">Welcome back, <span>{user}</span></div>'
@@ -445,6 +400,788 @@ def home_page():
                 st.write("")
                 st.button(f"Open {title} →", key=f"home_{key}", use_container_width=True, on_click=goto, args=(key,))
         st.markdown("<br>", unsafe_allow_html=True)
+
+
+# -------------------------------------------------
+# Small-business suite: business type, settings, navigation
+# -------------------------------------------------
+SME_NAV_ITEMS = [
+    ("home", "🏠  Home"),
+    ("upload_map", "📥  Upload & Map Data"),
+    ("dashboard", "📊  Dashboard"),
+    ("reorder", "🛒  Reorder List"),
+    ("dead", "🧊  Dead & Slow Stock"),
+    ("expiry", "⏰  Expiry Watch"),
+    ("account", "👤  Account & Users"),
+]
+NAV_LABELS.update(dict(SME_NAV_ITEMS))
+
+SME_STATE_KEYS = [
+    "business_type", "choose_business", "sme_data", "sme_report", "sme_mapping",
+    "sme_saved_mapping", "map_ver", "set_lead_days", "set_safety_days", "set_review_days",
+    "set_slow_months", "set_overstock_months", "set_expiry_alert_days", "set_currency",
+]
+
+STATUS_COLORS_SME = {
+    "Healthy": "#16a34a", "Low stock": "#f59e0b", "Stockout": "#dc2626", "Dead stock": "#6b7280",
+    "Overstock": "#7c3aed", "Slow-moving": "#eab308", "Inactive": "#374151",
+}
+
+
+def current_nav_keys():
+    bt = st.session_state.get("business_type")
+    if bt is None:
+        return []
+    if bt == "multibranch":
+        return [k for k, _ in NAV_ITEMS]
+    show_expiry = se.BUSINESS_PROFILES[bt]["expiry"]
+    data = st.session_state.get("sme_data")
+    if data is not None and data["Expiry"].notna().any():
+        show_expiry = True
+    return [k for k, _ in SME_NAV_ITEMS if k != "expiry" or show_expiry]
+
+
+def init_sme_settings(force=False):
+    bt = st.session_state.get("business_type")
+    if bt is None:
+        return
+    for k, v in se.BUSINESS_PROFILES[bt]["settings"].items():
+        if force or f"set_{k}" not in st.session_state:
+            st.session_state[f"set_{k}"] = v
+    if "set_currency" not in st.session_state:
+        st.session_state["set_currency"] = se.CURRENCY_DEFAULT
+
+
+def get_sme_settings():
+    bt = st.session_state.get("business_type") or "minimart"
+    base = se.BUSINESS_PROFILES[bt]["settings"]
+    s = {k: st.session_state.get(f"set_{k}", v) for k, v in base.items()}
+    s["overstock_months"] = max(float(s["overstock_months"]), float(s["slow_months"]) + 0.5)
+    s["currency"] = (st.session_state.get("set_currency") or se.CURRENCY_DEFAULT).strip()
+    return s
+
+
+def set_business(bt):
+    st.session_state.business_type = bt
+    st.session_state.choose_business = False
+    st.session_state.nav = "home"
+    init_sme_settings(force=True)
+
+
+def start_change_business():
+    st.session_state.choose_business = True
+
+
+def do_logout():
+    keys = ["authenticated", "username", "nav", "global_upload"] + SME_STATE_KEYS
+    for key in keys:
+        st.session_state.pop(key, None)
+
+
+def sidebar_settings():
+    with st.expander("⚙️ Business settings"):
+        st.caption("Pre-filled for your business type. Change anything to suit your shop.")
+        st.number_input("Supplier lead time (days)", 0, 120, step=1, key="set_lead_days")
+        st.number_input("Safety buffer (days)", 0, 60, step=1, key="set_safety_days")
+        st.number_input("Days between orders", 1, 90, step=1, key="set_review_days")
+        st.number_input("Slow-moving above (months of cover)", 0.5, 24.0, step=0.5, key="set_slow_months")
+        st.number_input("Overstock above (months of cover)", 1.0, 36.0, step=0.5, key="set_overstock_months")
+        st.number_input("Expiry alert window (days)", 0, 730, step=5, key="set_expiry_alert_days")
+        st.text_input("Currency", key="set_currency")
+
+
+def render_sidebar():
+    user = html.escape(str(st.session_state.username))
+    bt = st.session_state.get("business_type")
+    with st.sidebar:
+        st.markdown(
+            '<div class="sb-brand">📦 StockFlow</div>'
+            '<div class="sb-sub">Retail Inventory Intelligence</div>'
+            f'<div class="sb-user"><span class="user-badge">SIGNED IN</span>&nbsp; <b>{user}</b></div>',
+            unsafe_allow_html=True,
+        )
+        if bt is None:
+            st.caption("Choose your business type on the right to continue.")
+            st.button("Logout", use_container_width=True, on_click=do_logout, key="sb_logout")
+            return
+
+        prof = se.BUSINESS_PROFILES[bt]
+        st.markdown(
+            f'<div class="sb-chip">{prof["icon"]} <b>{html.escape(prof["label"])}</b></div>',
+            unsafe_allow_html=True,
+        )
+        st.button("Change business type", use_container_width=True, on_click=start_change_business, key="sb_change_bt")
+
+        keys = current_nav_keys()
+        if st.session_state.get("nav") not in keys:
+            st.session_state.nav = "home"
+        st.markdown('<div class="sb-label">MODULES</div>', unsafe_allow_html=True)
+        st.radio("Navigation", keys, format_func=lambda k: NAV_LABELS[k], key="nav", label_visibility="collapsed")
+
+        st.markdown('<div class="sb-label">WORKBOOK (UPLOAD ONCE)</div>', unsafe_allow_html=True)
+        st.file_uploader(
+            "Stock and sales file",
+            type=["xlsx", "xls", "csv"],
+            key="global_upload",
+            label_visibility="collapsed",
+            help="Upload your Excel or CSV file once. Every module reads from it.",
+        )
+        wb = get_workbook()
+        if wb is not None:
+            if wb.name.lower().endswith(".csv"):
+                detail = "CSV file"
+            else:
+                sheets = _sheet_names(wb.getvalue())
+                detail = f"{len(sheets)} sheet(s): " + (", ".join(html.escape(str(x)) for x in sheets[:6]) or "none found")
+            st.markdown(
+                f'<div class="sb-chip">✅ <b>{html.escape(wb.name)}</b><br><small>{detail}</small></div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.caption("No file loaded yet.")
+
+        if bt != "multibranch":
+            sidebar_settings()
+
+        st.markdown("---")
+        st.button("Logout", use_container_width=True, on_click=do_logout, key="sb_logout")
+
+
+# -------------------------------------------------
+# Business type chooser
+# -------------------------------------------------
+def business_setup_page():
+    st.markdown(
+        '<div class="sf-hero"><div class="sf-hero-title">What type of <span>business</span> do you run?</div>'
+        '<div class="sf-hero-sub">Pick one. StockFlow pre-sets reorder times, stock limits and reports to fit it. '
+        'You can change it any time and fine-tune every setting.</div></div>',
+        unsafe_allow_html=True,
+    )
+    types = list(se.BUSINESS_PROFILES.keys())
+    for start in range(0, len(types), 3):
+        cols = st.columns(3, gap="large")
+        for col, bt in zip(cols, types[start:start + 3]):
+            prof = se.BUSINESS_PROFILES[bt]
+            with col:
+                tips = "".join(f"<br>• {html.escape(t)}" for t in prof["tips"])
+                st.markdown(
+                    f'<div class="sf-card"><div class="logo-circle transfer">{prof["icon"]}</div>'
+                    f'<h3>{html.escape(prof["label"])}</h3><p>{html.escape(prof["blurb"])}</p>'
+                    f'<p style="margin-top:0.6rem; font-size:0.8rem;">{tips}</p></div>',
+                    unsafe_allow_html=True,
+                )
+                st.write("")
+                st.button(f"Choose {prof['label'].split(' /')[0].split(' (')[0]}", key=f"pick_{bt}",
+                          use_container_width=True, on_click=set_business, args=(bt,))
+        st.markdown("<br>", unsafe_allow_html=True)
+    if st.session_state.get("business_type"):
+        st.button("← Keep my current choice", on_click=lambda: st.session_state.update(choose_business=False))
+
+
+# -------------------------------------------------
+# Small-business Home
+# -------------------------------------------------
+def home_page():
+    if st.session_state.get("business_type") == "multibranch":
+        home_page_multibranch()
+        return
+    prof = se.BUSINESS_PROFILES[st.session_state.business_type]
+    user = html.escape(str(st.session_state.username))
+    st.markdown(
+        f'<div class="sf-hero"><div class="sf-hero-title">Welcome back, <span>{user}</span></div>'
+        f'<div class="sf-hero-sub">{prof["icon"]} {html.escape(prof["label"])} · upload your file once, '
+        'match the columns, and your reports appear.</div></div>',
+        unsafe_allow_html=True,
+    )
+    s1, s2, s3 = st.columns(3, gap="medium")
+    s1.markdown('<div class="sf-step"><b>1 · Upload</b><br>Add your stock and sales file (Excel or CSV) in the sidebar.</div>', unsafe_allow_html=True)
+    s2.markdown('<div class="sf-step"><b>2 · Match columns</b><br>Confirm which column is Product, Stock, Sold…</div>', unsafe_allow_html=True)
+    s3.markdown('<div class="sf-step"><b>3 · Act</b><br>Reorder list, dead stock, expiry alerts, all ready to download.</div>', unsafe_allow_html=True)
+
+    st.write("")
+    report = st.session_state.get("sme_report")
+    if report:
+        st.success(f"✅ Data ready: {report['rows']:,} product lines · {report['months']} months of sales. Open any report below.")
+    elif get_workbook() is None:
+        st.info("📁 No file yet. Use the **file box in the sidebar** (open it with the » arrow at the top-left on small screens).")
+    else:
+        st.info("📥 File uploaded. Next step: open **Upload & Map Data** and confirm your columns.")
+
+    cards = [
+        ("upload_map", "transfer", "📥", "Upload & Map Data", "Match your columns once, in any file format"),
+        ("dashboard", "analysis", "📊", "Dashboard", "Stock health, best sellers and money tied up"),
+        ("reorder", "lpo", "🛒", "Reorder List", "What to order, how many, ready to send to suppliers"),
+        ("dead", "aged", "🧊", "Dead & Slow Stock", "Find the cash stuck on your shelves"),
+    ]
+    if "expiry" in current_nav_keys():
+        cards.append(("expiry", "health", "⏰", "Expiry Watch", "Catch stock that will expire before it sells"))
+    for start in range(0, len(cards), 3):
+        cols = st.columns(3, gap="large")
+        for col, (key, css, emoji, title, desc) in zip(cols, cards[start:start + 3]):
+            with col:
+                st.markdown(
+                    f'<div class="sf-card"><div class="logo-circle {css}">{emoji}</div>'
+                    f'<h3>{title}</h3><p>{desc}</p></div>',
+                    unsafe_allow_html=True,
+                )
+                st.write("")
+                st.button(f"Open {title} →", key=f"home_{key}", use_container_width=True, on_click=goto, args=(key,))
+        st.markdown("<br>", unsafe_allow_html=True)
+
+
+# -------------------------------------------------
+# Upload & Map Data
+# -------------------------------------------------
+NONE_OPT = "— none —"
+
+
+@st.cache_data(show_spinner="Reading sheet…")
+def sme_table(file_bytes, filename, sheet, header_row):
+    return se.load_table(file_bytes, filename, sheet, header_row)
+
+
+def _mk(sig, name):
+    return "m_" + hashlib.md5(f"{sig}|{name}".encode()).hexdigest()[:14]
+
+
+def _col_select(container, label, field, cols, guess, saved, sig, tag):
+    opts = [NONE_OPT] + list(cols)
+    default = saved.get(field) if saved.get(field) in cols else guess.get(field)
+    idx = opts.index(default) if default in opts else 0
+    v = container.selectbox(label, opts, index=idx, key=_mk(sig, tag + field))
+    return None if v == NONE_OPT else v
+
+
+def _load_mapping_cb():
+    f = st.session_state.get("map_json")
+    if f is None:
+        return
+    try:
+        data = json.loads(f.getvalue().decode("utf-8"))
+        if isinstance(data, dict) and "stock" in data:
+            st.session_state.sme_saved_mapping = data
+            st.session_state.map_ver = st.session_state.get("map_ver", 0) + 1
+    except Exception:
+        st.session_state["map_json_error"] = True
+
+
+def sme_upload_page():
+    module_header("📥 Upload & Map Data", "Tell StockFlow which column is which. It guesses, you confirm.", "")
+    wb = require_workbook(
+        "Works with Excel or CSV: POS exports, stock sheets, monthly sales tables, or one-row-per-sale lists.",
+        allow_csv=True,
+    )
+    if wb is None:
+        return
+    fbytes, fname = wb.getvalue(), wb.name
+    is_csv = fname.lower().endswith(".csv")
+    sheets = se.list_sheets(fbytes, fname)
+    if not sheets:
+        st.error("This file could not be read. Please upload an Excel (.xlsx) or CSV file.")
+        return
+    fkey = hashlib.md5(fname.encode()).hexdigest()[:8]
+
+    # ---- Step 1: layout ----
+    st.markdown("#### 1 · How is your data laid out?")
+    low = [x.lower() for x in sheets]
+    has_two = (not is_csv) and len(sheets) >= 2
+    guess_two = has_two and any("sale" in x for x in low) and any(("stock" in x or "invent" in x) for x in low)
+    layout_opts = ["one_sheet", "two_sheets"] if has_two else ["one_sheet"]
+    layout_names = {
+        "one_sheet": "Stock and sales are together in one table",
+        "two_sheets": "Stock and sales are on two separate sheets",
+    }
+    layout = st.radio("Layout", layout_opts, index=layout_opts.index("two_sheets") if guess_two else 0,
+                      format_func=lambda k: layout_names[k], key=f"lay_{fkey}",
+                      label_visibility="collapsed", horizontal=True)
+
+    c1, c2 = st.columns(2)
+    default_stock = next((x for x in sheets if any(w in x.lower() for w in ["stock", "invent"])), sheets[0])
+    stock_sheet = c1.selectbox("Stock sheet" if layout == "two_sheets" else "Sheet", sheets,
+                               index=sheets.index(default_stock), key=f"ss_{fkey}")
+    sales_sheet = None
+    if layout == "two_sheets":
+        default_sales = next((x for x in sheets if "sale" in x.lower() and x != stock_sheet),
+                             next((x for x in sheets if x != stock_sheet), sheets[0]))
+        sales_sheet = c2.selectbox("Sales sheet", sheets, index=sheets.index(default_sales), key=f"sl_{fkey}")
+    with st.expander("Headers not detected correctly? (advanced)"):
+        h1 = st.number_input("Stock table: header row number (0 = detect automatically)", 0, 200, 0, key=f"h1_{fkey}")
+        h2 = 0
+        if layout == "two_sheets":
+            h2 = st.number_input("Sales table: header row number (0 = detect automatically)", 0, 200, 0, key=f"h2_{fkey}")
+
+    try:
+        stock_df = sme_table(fbytes, fname, stock_sheet, int(h1))
+        sales_df = sme_table(fbytes, fname, sales_sheet, int(h2)) if layout == "two_sheets" else stock_df
+    except Exception as exc:
+        st.error(f"Could not read the sheet: {exc}")
+        return
+    with st.expander("👀 Preview of your data"):
+        st.caption("Stock table" if layout == "two_sheets" else "Your table")
+        st.dataframe(stock_df.head(8), use_container_width=True)
+        if layout == "two_sheets":
+            st.caption("Sales table")
+            st.dataframe(sales_df.head(8), use_container_width=True)
+
+    # ---- Step 2: how sales are recorded ----
+    st.markdown("#### 2 · How are your sales recorded?")
+    sales_cols = list(sales_df.columns)
+    stock_cols = list(stock_df.columns)
+    months_guess = se.guess_month_columns(sales_cols)
+    g_sales_tbl = se.guess_columns(sales_cols, ["product", "branch", "sold", "sold_any", "date"])
+    shape_opts = ["total", "monthly"] + (["transactions"] if layout == "two_sheets" else [])
+    shape_names = {
+        "total": "One column with the total quantity sold",
+        "monthly": "One column per month (Jan, Feb, Mar …)",
+        "transactions": "One row per sale, with a date (e.g. a POS export)",
+    }
+    if len(months_guess) >= 2:
+        default_shape = "monthly"
+    elif layout == "two_sheets" and g_sales_tbl.get("date"):
+        default_shape = "transactions"
+    else:
+        default_shape = "total"
+    shape = st.radio("Sales shape", shape_opts, index=shape_opts.index(default_shape),
+                     format_func=lambda k: shape_names[k], key=f"shape_{fkey}_{layout}",
+                     label_visibility="collapsed")
+
+    # ---- Step 3: mapping ----
+    saved = st.session_state.get("sme_saved_mapping") or {}
+    saved_stock, saved_sales = saved.get("stock", {}), saved.get("sales", {})
+    sig = f"{fname}|{stock_sheet}|{sales_sheet}|{layout}|{shape}|{h1}|{st.session_state.get('map_ver', 0)}"
+
+    st.markdown("#### 3 · Match your columns")
+    st.caption("We guessed these. Check each one and fix any that are wrong. A star (*) means required.")
+    fields = ["product", "stock", "category", "branch", "cost", "price", "expiry", "supplier", "sku"]
+    if layout == "one_sheet":
+        fields += ["sold", "sold_any"]
+    g_stock = se.guess_columns(stock_cols, fields)
+
+    st.markdown("**Stock information**")
+    a, b, c = st.columns(3)
+    m_product = _col_select(a, "Product name *", "product", stock_cols, g_stock, saved_stock, sig, "s_")
+    m_stock = _col_select(b, "Stock on hand *", "stock", stock_cols, g_stock, saved_stock, sig, "s_")
+    m_category = _col_select(c, "Category (optional)", "category", stock_cols, g_stock, saved_stock, sig, "s_")
+    a, b, c = st.columns(3)
+    m_cost = _col_select(a, "Buying / cost price (optional)", "cost", stock_cols, g_stock, saved_stock, sig, "s_")
+    m_price = _col_select(b, "Selling price (optional)", "price", stock_cols, g_stock, saved_stock, sig, "s_")
+    m_expiry = _col_select(c, "Expiry date (optional)", "expiry", stock_cols, g_stock, saved_stock, sig, "s_")
+    a, b, c = st.columns(3)
+    m_supplier = _col_select(a, "Supplier (optional)", "supplier", stock_cols, g_stock, saved_stock, sig, "s_")
+    m_branch = _col_select(b, "Branch / shop (optional)", "branch", stock_cols, g_stock, saved_stock, sig, "s_")
+    m_sku = _col_select(c, "Code / barcode (optional)", "sku", stock_cols, g_stock, saved_stock, sig, "s_")
+
+    st.markdown("**Sales information**")
+    sales_map = {}
+    months_value = 3.0
+    mapped_stock_cols = {m_product, m_stock, m_category, m_cost, m_price, m_expiry, m_supplier, m_branch, m_sku}
+    if layout == "two_sheets":
+        a, b = st.columns(2)
+        sales_map["product"] = _col_select(a, "Product name (sales table) *", "product", sales_cols,
+                                           g_sales_tbl, saved_sales, sig, "x_")
+        sales_map["branch"] = _col_select(b, "Branch / shop (optional)", "branch", sales_cols,
+                                          g_sales_tbl, saved_sales, sig, "x_")
+        gs = dict(g_sales_tbl)
+        gs["sold"] = gs.get("sold") or gs.get("sold_any")
+        sales_cols_for = sales_cols
+    else:
+        gs = {"sold": g_stock.get("sold") or g_stock.get("sold_any")}
+        sales_cols_for = stock_cols
+
+    if shape in ("total", "transactions"):
+        a, b = st.columns(2)
+        sales_map["sold"] = _col_select(a, "Quantity sold *", "sold", sales_cols_for, gs, saved_sales, sig, "x_")
+        if shape == "transactions":
+            sales_map["date"] = _col_select(b, "Date of sale *", "date", sales_cols_for, g_sales_tbl, saved_sales, sig, "x_")
+        else:
+            months_value = b.number_input("How many months does this cover? *", 0.5, 120.0,
+                                          float(saved.get("months") or 3.0), 0.5, key=_mk(sig, "months"))
+    else:
+        default_months = [m for m in (saved_sales.get("month_cols") or months_guess) if m in sales_cols_for]
+        default_months = [m for m in default_months if m not in mapped_stock_cols]
+        sales_map["month_cols"] = st.multiselect(
+            "Month columns * (every month you want counted)", sales_cols_for, default=default_months,
+            key=_mk(sig, "monthcols"))
+
+    fuzzy = True
+    if layout == "two_sheets":
+        fuzzy = st.checkbox("Match similar product names between stock and sales (recommended)", value=True,
+                            key=_mk(sig, "fuzzy"))
+
+    st.markdown("#### 4 · Build your reports")
+    mapping = {
+        "layout": layout, "sales_shape": shape, "months": months_value,
+        "stock": {"product": m_product, "stock": m_stock, "category": m_category, "branch": m_branch,
+                  "cost": m_cost, "price": m_price, "expiry": m_expiry, "supplier": m_supplier, "sku": m_sku},
+        "sales": sales_map,
+    }
+    if st.button("✅ Build my reports", key="sme_build", type="primary"):
+        errs = se.validate_mapping(mapping)
+        if errs:
+            for e in errs:
+                st.error(e)
+        else:
+            try:
+                with st.spinner("Building your data…"):
+                    data, report = se.build_dataset(stock_df, sales_df, mapping, fuzzy=fuzzy)
+                st.session_state.sme_data = data
+                st.session_state.sme_report = report
+                st.session_state.sme_mapping = mapping
+                st.session_state.sme_file = fname
+            except ValueError as exc:
+                st.error(str(exc))
+            except Exception as exc:
+                st.error(f"Something went wrong while reading your data: {exc}")
+
+    with st.expander("💾 Save or load your column matching"):
+        st.caption("Save this once, then load it next time you upload a file with the same columns.")
+        if st.session_state.get("sme_mapping"):
+            st.download_button("⬇️ Save this column matching", data=json.dumps(st.session_state.sme_mapping, indent=2),
+                               file_name="stockflow_column_matching.json", mime="application/json")
+        st.file_uploader("Load a saved column matching (.json)", type=["json"], key="map_json",
+                         on_change=_load_mapping_cb)
+        if st.session_state.pop("map_json_error", False):
+            st.error("That file is not a valid StockFlow column matching.")
+
+    report = st.session_state.get("sme_report")
+    if report:
+        _show_build_result(report)
+
+
+def _show_build_result(report):
+    st.markdown("---")
+    st.success("✅ Your data is ready. All reports now use it.")
+    k1, k2, k3, k4 = st.columns(4)
+    k1.metric("Product lines", f"{report['rows']:,}")
+    k2.metric("Months of sales", f"{report['months']}")
+    k3.metric("Branches / shops", f"{report['branches']}")
+    k4.metric("Cost prices", "Yes" if report["has_cost"] else "No")
+    if report["sales_not_in_stock_count"]:
+        sample = ", ".join(report["sales_not_in_stock"][:5])
+        st.warning(
+            f"{report['sales_not_in_stock_count']} sold product(s) were not found in your stock list "
+            f"(e.g. {sample}). They are treated as out of stock. If the names are spelt differently on the two "
+            "sheets, fix the names and build again."
+        )
+    if report["fuzzy_matched"]:
+        st.info(f"{report['fuzzy_matched']} product name(s) were matched by similarity (small spelling differences).")
+    if report["branch_note"]:
+        st.info(report["branch_note"])
+    if not report["has_cost"]:
+        st.caption("Tip: map a buying price column to see how much money is tied up in slow and dead stock.")
+    st.dataframe(st.session_state.sme_data.head(15), use_container_width=True)
+    st.button("Go to Dashboard →", on_click=goto, args=("dashboard",), key="go_dash")
+
+
+# -------------------------------------------------
+# Shared helpers for the report pages
+# -------------------------------------------------
+def sme_require_data():
+    df = st.session_state.get("sme_data")
+    if df is not None:
+        return df
+    st.markdown(
+        '<div class="sf-empty"><div class="big">📥</div><h3>No data yet</h3>'
+        "<p>Upload your file and confirm the columns first. It only takes a minute.</p></div>",
+        unsafe_allow_html=True,
+    )
+    st.write("")
+    st.button("Go to Upload & Map Data →", on_click=goto, args=("upload_map",), key="empty_go_upload")
+    return None
+
+
+def sme_filters(d, key):
+    out = d
+    branches = sorted(d["Branch"].unique())
+    cats = sorted([c for c in d["Category"].unique() if c])
+    if len(branches) <= 1 and not cats:
+        return out
+    c1, c2 = st.columns(2)
+    if len(branches) > 1:
+        sel = c1.multiselect("Branch / shop", branches, default=branches, key=f"{key}_br")
+        out = out[out["Branch"].isin(sel)]
+    if cats:
+        sel2 = c2.multiselect("Category", cats, default=cats, key=f"{key}_cat")
+        out = out[out["Category"].isin(sel2) | (out["Category"] == "")]
+    return out
+
+
+def _drop_empty_cols(frame, always=()):
+    keep = []
+    for c in frame.columns:
+        col = frame[c]
+        if c in always:
+            keep.append(c)
+        elif col.dtype == object and (col.astype(str).str.strip() == "").all():
+            continue
+        elif pd.api.types.is_numeric_dtype(col) and c in ("Cost", "Price", "Stock_Value", "Order_Value", "Excess_Value") and (col == 0).all():
+            continue
+        else:
+            keep.append(c)
+    return frame[keep]
+
+
+def money(x, cur):
+    return f"{cur} {x:,.0f}"
+
+
+# -------------------------------------------------
+# Dashboard
+# -------------------------------------------------
+def sme_dashboard_page():
+    module_header("📊 Dashboard", "Your stock at a glance: what is healthy, what is out, and where cash is stuck", "")
+    df = sme_require_data()
+    if df is None:
+        return
+    s = get_sme_settings()
+    cur = s["currency"]
+    report = st.session_state.get("sme_report", {})
+    d = sme_filters(se.classify(df, s), "dash")
+    active = d[d["Status"] != "Inactive"]
+    if active.empty:
+        st.warning("No active products to show with these filters.")
+        return
+
+    n = lambda status: int((active["Status"] == status).sum())
+    k1, k2, k3, k4, k5, k6 = st.columns(6)
+    k1.metric("Products", f"{len(active):,}")
+    k2.metric("Units in stock", f"{int(active['Stock'].sum()):,}")
+    k3.metric("Sold / month", f"{active['Monthly_Avg'].sum():,.0f}")
+    k4.metric("Out of stock", f"{n('Stockout'):,}")
+    k5.metric("Running low", f"{n('Low stock'):,}")
+    k6.metric("Dead stock", f"{n('Dead stock'):,}")
+
+    if report.get("has_cost"):
+        dead_val = float(active.loc[active["Status"] == "Dead stock", "Stock_Value"].sum())
+        excess_val = float(active["Excess_Value"].sum())
+        total_val = float(active["Stock_Value"].sum())
+        st.markdown(
+            f'<div class="insight-banner">💰 Your stock is worth <b>{money(total_val, cur)}</b> at cost. '
+            f'<b>{money(dead_val, cur)}</b> is stuck in dead stock (no sales) and about '
+            f'<b>{money(excess_val, cur)}</b> is excess above what you need.</div>',
+            unsafe_allow_html=True,
+        )
+    else:
+        st.markdown(
+            '<div class="insight-banner">💡 Add a buying-price column in <b>Upload & Map Data</b> to see how much '
+            "money is tied up in slow and dead stock.</div>",
+            unsafe_allow_html=True,
+        )
+
+    c1, c2 = st.columns([1, 1.3])
+    with c1:
+        counts = active["Status"].value_counts().reset_index()
+        counts.columns = ["Status", "Count"]
+        fig = px.pie(counts, names="Status", values="Count", hole=0.5, title="Stock health",
+                     color="Status", color_discrete_map=STATUS_COLORS_SME)
+        fig.update_layout(margin=dict(t=60, b=10, l=10, r=10))
+        st.plotly_chart(fig, use_container_width=True)
+    with c2:
+        top = active.sort_values("Monthly_Avg", ascending=False).head(10).sort_values("Monthly_Avg")
+        fig2 = px.bar(top, x="Monthly_Avg", y="Product", orientation="h", color="Status",
+                      color_discrete_map=STATUS_COLORS_SME, title="Top 10 best sellers (units / month)")
+        fig2.update_layout(margin=dict(t=60, b=10, l=10, r=10), yaxis_title=None, xaxis_title="Units per month")
+        st.plotly_chart(fig2, use_container_width=True)
+
+    if active["Category"].replace("", np.nan).notna().any():
+        metric = "Stock_Value" if report.get("has_cost") else "Stock"
+        label = f"Stock value ({cur})" if metric == "Stock_Value" else "Units in stock"
+        cat = (active.assign(Category=active["Category"].replace("", "Uncategorised"))
+               .groupby("Category", as_index=False)[metric].sum().sort_values(metric, ascending=False).head(15))
+        fig3 = px.bar(cat, x="Category", y=metric, title=f"{label} by category",
+                      color_discrete_sequence=["#14b8a6"])
+        fig3.update_layout(margin=dict(t=60, b=10, l=10, r=10), xaxis_tickangle=-30, yaxis_title=label)
+        st.plotly_chart(fig3, use_container_width=True)
+
+    st.markdown("### What to do next")
+    plan = se.reorder_plan(d, s)
+    a, b, c = st.columns(3)
+    a.markdown(f'<div class="sf-step"><b>🛒 {len(plan)} items to reorder</b><br>'
+               f'{int((plan["Priority"] == "1 - Critical").sum()) if len(plan) else 0} are completely out of stock.</div>',
+               unsafe_allow_html=True)
+    b.markdown(f'<div class="sf-step"><b>🧊 {n("Dead stock") + n("Overstock")} items tying up cash</b><br>'
+               "Dead stock and overstock to clear or stop ordering.</div>", unsafe_allow_html=True)
+    if "expiry" in current_nav_keys():
+        e = se.expiry_report(d, s["expiry_alert_days"])
+        risk = int(e["At_Risk"].sum()) if len(e) else 0
+        c.markdown(f'<div class="sf-step"><b>⏰ {risk} items at expiry risk</b><br>Will expire before they sell.</div>',
+                   unsafe_allow_html=True)
+    else:
+        c.markdown('<div class="sf-step"><b>⚙️ Fine-tune</b><br>Adjust lead time and limits in the sidebar settings.</div>',
+                   unsafe_allow_html=True)
+    x1, x2, x3 = st.columns(3)
+    x1.button("Open Reorder List →", on_click=goto, args=("reorder",), key="dash_go_reorder", use_container_width=True)
+    x2.button("Open Dead & Slow Stock →", on_click=goto, args=("dead",), key="dash_go_dead", use_container_width=True)
+    if "expiry" in current_nav_keys():
+        x3.button("Open Expiry Watch →", on_click=goto, args=("expiry",), key="dash_go_exp", use_container_width=True)
+
+
+# -------------------------------------------------
+# Reorder List
+# -------------------------------------------------
+def sme_reorder_page():
+    module_header("🛒 Reorder List", "What to order, how many, and how urgent", "")
+    df = sme_require_data()
+    if df is None:
+        return
+    s = get_sme_settings()
+    cur = s["currency"]
+    d = sme_filters(se.classify(df, s), "reorder")
+    plan = se.reorder_plan(d, s)
+    st.caption(
+        f"Rule: order when stock covers fewer than {s['lead_days'] + s['safety_days']} days "
+        f"(lead time {s['lead_days']} + safety {s['safety_days']}). Each order tops up to "
+        f"{s['lead_days'] + s['safety_days'] + s['review_days']} days of sales. Change these in the sidebar settings."
+    )
+    if plan.empty:
+        st.success("Nothing needs reordering right now. 🎉")
+        return
+
+    prios = sorted(plan["Priority"].unique())
+    pick = st.multiselect("Show priorities", prios, default=prios, key="reorder_prio")
+    plan = plan[plan["Priority"].isin(pick)]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Items to order", f"{len(plan):,}")
+    m2.metric("Units to order", f"{int(plan['Order_Qty'].sum()):,}")
+    m3.metric("Out of stock now", f"{int((plan['Priority'] == '1 - Critical').sum()):,}")
+    est = float(plan["Order_Value"].sum())
+    m4.metric("Estimated cost", money(est, cur) if est > 0 else "Add cost prices")
+
+    show = plan[["Priority", "Product", "Category", "Branch", "Supplier", "Stock", "Monthly_Avg",
+                 "Cover_Days", "Order_Qty", "Cost", "Order_Value"]].copy()
+    show["Cover_Days"] = show["Cover_Days"].clip(upper=999)
+    show = _drop_empty_cols(show, always=("Priority", "Product", "Stock", "Order_Qty"))
+    if show["Branch"].nunique() <= 1 and "Branch" in show.columns:
+        show = show.drop(columns=["Branch"])
+    st.dataframe(show, use_container_width=True, height=420)
+
+    by_sup = (plan.assign(Supplier=plan["Supplier"].replace("", "General"))
+              .groupby("Supplier", as_index=False).agg(Items=("Product", "count"), Units=("Order_Qty", "sum"),
+                                                       Estimated_Cost=("Order_Value", "sum")))
+    st.download_button(
+        "⬇️ Download Reorder List (Excel)",
+        data=to_excel_bytes({"Reorder_List": show, "By_Supplier": by_sup}),
+        file_name=f"Reorder_List_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
+    st.text_area("Copy and paste into WhatsApp / SMS", value=se.reorder_message(plan, cur), height=220)
+
+
+# -------------------------------------------------
+# Dead & Slow stock
+# -------------------------------------------------
+def sme_dead_page():
+    module_header("🧊 Dead & Slow Stock", "Find the cash stuck on your shelves", "")
+    df = sme_require_data()
+    if df is None:
+        return
+    s = get_sme_settings()
+    cur = s["currency"]
+    has_cost = bool(st.session_state.get("sme_report", {}).get("has_cost"))
+    d = sme_filters(se.classify(df, s), "dead")
+
+    cfg = [
+        ("Dead stock", "🧊 Dead stock", "No sales in the period. Try a discount, bundle it, return it to the supplier, "
+                                       "and stop reordering."),
+        ("Overstock", "📦 Overstock", f"More than {s['overstock_months']} months of cover. Pause reordering until it falls."),
+        ("Slow-moving", "🐢 Slow-moving", f"More than {s['slow_months']} months of cover. Order smaller quantities."),
+    ]
+    tabs = st.tabs([c[1] for c in cfg])
+    sheets = {}
+    for tab, (status, title, tip) in zip(tabs, cfg):
+        with tab:
+            sub = d[d["Status"] == status].copy()
+            st.caption(tip)
+            if sub.empty:
+                st.success(f"No {status.lower()} items. 🎉")
+                continue
+            m1, m2, m3 = st.columns(3)
+            m1.metric("Items", f"{len(sub):,}")
+            m2.metric("Units", f"{int(sub['Stock'].sum()):,}")
+            if has_cost:
+                val = float(sub["Stock_Value"].sum()) if status != "Overstock" else float(sub["Excess_Value"].sum())
+                m3.metric("Cash tied up" if status != "Overstock" else "Excess cash tied up", money(val, cur))
+            cols = ["Product", "Category", "Branch", "Supplier", "Stock", "Sold", "Monthly_Avg", "Cover_Days",
+                    "Cost", "Stock_Value"] + (["Excess_Units", "Excess_Value"] if status == "Overstock" else [])
+            sub = sub[cols].copy()
+            sub["Cover_Days"] = sub["Cover_Days"].clip(upper=9999)
+            sub = _drop_empty_cols(sub, always=("Product", "Stock"))
+            if "Branch" in sub.columns and sub["Branch"].nunique() <= 1:
+                sub = sub.drop(columns=["Branch"])
+            sort_col = "Stock_Value" if "Stock_Value" in sub.columns else "Stock"
+            sub = sub.sort_values(sort_col, ascending=False)
+            st.dataframe(sub, use_container_width=True, height=380)
+            sheets[status.replace(" ", "_").replace("-", "_")] = sub
+    if sheets:
+        st.download_button(
+            "⬇️ Download Dead & Slow Stock Report (Excel)",
+            data=to_excel_bytes(sheets),
+            file_name=f"Dead_Slow_Stock_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True,
+        )
+
+
+# -------------------------------------------------
+# Expiry watch
+# -------------------------------------------------
+def sme_expiry_page():
+    module_header("⏰ Expiry Watch", "Stock that will expire before it sells", "")
+    df = sme_require_data()
+    if df is None:
+        return
+    s = get_sme_settings()
+    cur = s["currency"]
+    has_cost = bool(st.session_state.get("sme_report", {}).get("has_cost"))
+    if not df["Expiry"].notna().any():
+        st.info("No expiry dates in your data. Open **Upload & Map Data**, choose your expiry column, and build again.")
+        st.button("Go to Upload & Map Data →", on_click=goto, args=("upload_map",), key="exp_go_upload")
+        return
+    d = sme_filters(se.classify(df, s), "expiry")
+    alert = max(int(s["expiry_alert_days"]), 30)
+    e = se.expiry_report(d, alert)
+    if e.empty:
+        st.success("No stock with expiry dates under these filters.")
+        return
+
+    expired = e[e["Days_To_Expiry"] < 0]
+    soon = e[(e["Days_To_Expiry"] >= 0) & (e["Days_To_Expiry"] <= 30)]
+    risk = e[e["At_Risk"]]
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Already expired", f"{len(expired):,}")
+    m2.metric("Expire in 30 days", f"{len(soon):,}")
+    m3.metric(f"At risk (next {alert} days)", f"{len(risk):,}")
+    m4.metric("Value at risk", money(float(risk["Value_At_Risk"].sum()), cur) if has_cost else "Add cost prices")
+    st.caption("At risk = already expired, or will expire within the alert window before your normal sales can clear it.")
+
+    order = ["Expired", "0-30 days", "31-60 days", "61-90 days", "91-180 days", "180+ days"]
+    bucket = e.groupby("Bucket", as_index=False).agg(Items=("Product", "count"))
+    fig = px.bar(bucket, x="Bucket", y="Items", category_orders={"Bucket": order}, title="Items by time to expiry",
+                 color="Bucket", color_discrete_map={"Expired": "#dc2626", "0-30 days": "#f97316",
+                                                     "31-60 days": "#f59e0b", "61-90 days": "#eab308",
+                                                     "91-180 days": "#84cc16", "180+ days": "#16a34a"})
+    fig.update_layout(margin=dict(t=60, b=10, l=10, r=10), showlegend=False)
+    st.plotly_chart(fig, use_container_width=True)
+
+    only_risk = st.checkbox("Show only items at risk", value=True, key="exp_only_risk")
+    view = risk if only_risk else e
+    cols = ["Product", "Category", "Branch", "Supplier", "Stock", "Expiry", "Days_To_Expiry", "Bucket",
+            "Cover_Days", "At_Risk", "Stock_Value", "Value_At_Risk"]
+    view = view[cols].copy()
+    view["Cover_Days"] = view["Cover_Days"].clip(upper=9999)
+    view["Expiry"] = view["Expiry"].dt.strftime("%Y-%m-%d")
+    view = _drop_empty_cols(view, always=("Product", "Stock", "Expiry", "Days_To_Expiry"))
+    if "Branch" in view.columns and view["Branch"].nunique() <= 1:
+        view = view.drop(columns=["Branch"])
+    st.dataframe(view, use_container_width=True, height=380)
+    st.download_button(
+        "⬇️ Download Expiry Report (Excel)",
+        data=to_excel_bytes({"Expiry_Watch": view}),
+        file_name=f"Expiry_Watch_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        use_container_width=True,
+    )
 
 
 # -------------------------------------------------
@@ -756,10 +1493,14 @@ def cached_load(file_bytes):
     return load_and_prepare(BytesIO(file_bytes))
 
 
-def require_workbook(hint=None):
+def require_workbook(hint=None, allow_csv=False):
     """Return the shared workbook, or show a friendly empty state and return None."""
     wb = get_workbook()
     if wb is not None:
+        if wb.name.lower().endswith(".csv") and not allow_csv:
+            st.warning("This module needs an Excel workbook (.xlsx) with Sales and Stocks sheets. "
+                       "A CSV file is not supported here.")
+            return None
         return wb
     extra = f'<div class="hint">{hint}</div>' if hint else ""
     st.markdown(
@@ -1100,10 +1841,12 @@ def _is_lda_category(item_group):
 def _category_of(item_group):
     """Product-type keywords (TV / FRIDGE / WASHING MACHINE) if present,
     otherwise the ItemGroup1 value itself (e.g. LDA, MDA, SDA)."""
+    txt = str(item_group).strip().upper()
+    if "ELECTRONIC" in txt:
+        return "LDA"          # Electronics is treated as LDA
     mapped = _is_lda_category(item_group)
     if mapped:
         return mapped
-    txt = str(item_group).strip().upper()
     return txt if txt and txt != "NAN" else "UNSPECIFIED"
 
 
@@ -1120,7 +1863,7 @@ def build_brand_stock_vs_sales_report(df, categories=None):
     if "Months_Cover" not in work.columns:
         work["Months_Cover"] = 999
     work["Months_Cover"] = pd.to_numeric(work["Months_Cover"], errors="coerce").fillna(999)
-    work["Brand"] = work["Brand"].fillna("").astype(str).str.strip().replace("", "UNKNOWN")
+    work["Brand"] = work["Brand"].fillna("").astype(str).str.strip().str.upper().replace("", "UNKNOWN")
     work["Model No"] = work["Model No"].fillna("").astype(str).str.strip()
     work["Branch"] = work["Branch"].fillna("").astype(str).str.strip()
     work["LDA_Category"] = work["ItemGroup1"].apply(_category_of)
@@ -1138,7 +1881,6 @@ def build_brand_stock_vs_sales_report(df, categories=None):
     brand_agg = (
         work.groupby(["Branch", "LDA_Category", "Brand"], as_index=False)
         .agg(
-            SKUs=("Product_Key", "nunique"),
             Total_Stock=("Current_Stock", "sum"),
             Total_Sold=("Total_Sold", "sum"),
             Clean_Monthly_Avg=("Monthly_Avg", "sum"),
@@ -1147,6 +1889,14 @@ def build_brand_stock_vs_sales_report(df, categories=None):
             Avg_Months_Cover=("Months_Cover", lambda s: s[s < 999].mean() if (s < 999).any() else np.nan),
         )
     )
+    # SKU counts: only models the branch really holds / sells (the file lists every model for every branch)
+    sku_keys = ["Branch", "LDA_Category", "Brand"]
+    in_stock = (work[work["Current_Stock"] > 0].groupby(sku_keys)["Product_Key"].nunique()
+                .rename("SKUs_In_Stock").reset_index())
+    sold = (work[work["Total_Sold"] > 0].groupby(sku_keys)["Product_Key"].nunique()
+            .rename("SKUs_Sold").reset_index())
+    brand_agg = brand_agg.merge(in_stock, on=sku_keys, how="left").merge(sold, on=sku_keys, how="left")
+    brand_agg[["SKUs_In_Stock", "SKUs_Sold"]] = brand_agg[["SKUs_In_Stock", "SKUs_Sold"]].fillna(0).astype(int)
     brand_agg["Clean_Monthly_Avg"] = brand_agg["Clean_Monthly_Avg"].round(1)
     brand_agg["Avg_Months_Cover"] = brand_agg["Avg_Months_Cover"].round(1)
 
@@ -1362,7 +2112,7 @@ def _render_brand_tab_inner(df):
         st.dataframe(
             brand_report["2_Brand_Performance"][
                 [
-                    "Branch", "LDA_Category", "Brand",
+                    "Branch", "LDA_Category", "Brand", "SKUs_In_Stock", "SKUs_Sold",
                     "Total_Stock", "Total_Sold", "Clean_Monthly_Avg",
                     "Stock_Share_%", "Sales_Share_%", "Stock_vs_Sales_Gap",
                     "Sell_Through_%", "Flag", "Rank_by_Velocity",
@@ -2664,6 +3414,11 @@ def per_branch_transfer():
 # -------------------------------------------------
 PAGES = {
     "home": home_page,
+    "upload_map": sme_upload_page,
+    "dashboard": sme_dashboard_page,
+    "reorder": sme_reorder_page,
+    "dead": sme_dead_page,
+    "expiry": sme_expiry_page,
     "transfer": transfer_hub,
     "health": stock_health,
     "lpo": smart_lpo,
@@ -2676,5 +3431,9 @@ PAGES = {
 if not st.session_state.authenticated:
     login_page()
 else:
+    init_sme_settings()
     render_sidebar()
-    PAGES.get(st.session_state.nav, home_page)()
+    if st.session_state.get("business_type") is None or st.session_state.get("choose_business"):
+        business_setup_page()
+    else:
+        PAGES.get(st.session_state.nav, home_page)()
